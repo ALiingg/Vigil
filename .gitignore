@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+/server/target/
+**/*.rs.bk
+*.pdb
+
+# Release & installer packages
+/dist/
+*.exe
+*.zip
+
+# Local runtime / OS files
+.env
+*.log
+.DS_Store
+Thumbs.db

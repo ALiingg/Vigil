@@ -1,0 +1,27 @@
+services:
+  vigil-share:
+    build: .
+    container_name: vigil-share
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - VIGIL_BIND=0.0.0.0:8787
+      - VIGIL_DATA_DIR=/data
+      - VIGIL_PUBLIC_URL=https://share.example.com
+      - VIGIL_ADMIN_USER=admin
+      - VIGIL_ADMIN_PASS=ChangeMe-StrongPassword-123!
+      - CLIPLITE_MAX_STORAGE_GB=50
+      - VIGIL_DEFAULT_USER_QUOTA_GB=15
+      - VIGIL_EXPIRE_DAYS=30
+      - VIGIL_MAX_UPLOAD_MB=1024
+    volumes:
+      - /volume1/docker/vigil-share:/data
