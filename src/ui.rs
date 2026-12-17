@@ -1605,11 +1605,9 @@ impl ClipLiteApp {
             TrimExportMode::Max25MB => Some(25.0),
         };
         let out_dir = self.snap.config.output_dir.clone();
-        let audio_gain = if self.preview_muted {
-            0.0
-        } else {
-            self.preview_volume
-        };
+        // Preview volume only controls local monitoring; exported clip keeps full original
+        // audio (1.0) unless explicitly muted.
+        let audio_gain = if self.preview_muted { 0.0 } else { 1.0 };
 
         self.trimming = true;
         self.notice = match target_mb {
@@ -1687,11 +1685,9 @@ impl ClipLiteApp {
 
         let mode = self.trim_export_mode;
         let out_dir = self.snap.config.output_dir.clone();
-        let audio_gain = if self.preview_muted {
-            0.0
-        } else {
-            self.preview_volume
-        };
+        // Preview volume only controls local monitoring; exported clip keeps full original
+        // audio (1.0) unless explicitly muted.
+        let audio_gain = if self.preview_muted { 0.0 } else { 1.0 };
 
         self.trimming = true;
         self.notice = match mode {

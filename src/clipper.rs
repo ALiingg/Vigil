@@ -25,7 +25,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
     MFCreateAttributes, MFCreateMediaType, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
     MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
-    MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MFVideoFormat_H264,
     MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
     MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
 };
@@ -1219,9 +1219,14 @@ fn trim_compressed_inner(
     let src_w = ((packed_size >> 32) as u32).max(2);
     let src_h = ((packed_size & 0xFFFF_FFFF) as u32).max(2);
     let packed_fps = unsafe { native_v.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(pack_u64(60, 1));
-    let fps_num = ((packed_fps >> 32) as u32).clamp(15, 60);
+    let fps_num = (packed_fps >> 32) as u32;
     let fps_den = ((packed_fps & 0xFFFF_FFFF) as u32).max(1);
-    let eff_fps = (fps_num / fps_den).clamp(24, 60);
+    let raw_fps = if fps_num > 0 {
+        (fps_num as f64 / fps_den as f64).round() as u32
+    } else {
+        60
+    };
+    let eff_fps = raw_fps.clamp(24, 60);
 
     // Compute strict video bitrate budget so output stays under `target_max_mb`
     let dur = (end_sec - start_sec).max(1.0);
@@ -1241,7 +1246,11 @@ fn trim_compressed_inner(
     let out_w = (((src_w as f64 * scale) as u32) & !1).max(2);
     let out_h = (((src_h as f64 * scale) as u32) & !1).max(2);
 
-    // Configure reader video output to scaled NV12 (hardware video processor handles scaling!)
+    // Configure reader video output to scaled single-plane RGB32.
+    // Note: Using NV12 across MF SourceReader (with Video Processor scaling, e.g. 1440p -> 1080p)
+    // into MF SinkWriter triggers a classic plane-height offset mismatch (UV plane stays at 1440
+    // rows while SinkWriter reads UV from 1080 rows, tinting the top 2/3 of the frame bright green).
+    // Single-plane RGB32 eliminates Y/UV plane stride/height mismatches completely across AMD/NVIDIA/Intel.
     unsafe {
         let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
         let _ = reader.SetStreamSelection(v_idx, true);
@@ -1253,14 +1262,17 @@ fn trim_compressed_inner(
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
             .map_err(|e| e.to_string())?;
         dec_v
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| e.to_string())?;
+        dec_v
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(|e| e.to_string())?;
         dec_v
             .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))
             .map_err(|e| e.to_string())?;
         reader
             .SetCurrentMediaType(v_idx, None, &dec_v)
-            .map_err(|e| format!("配置硬件缩放 NV12 解码失败: {e}"))?;
+            .map_err(|e| format!("配置硬件缩放 RGB32 解码失败: {e}"))?;
     }
     let actual_v_in = unsafe { reader.GetCurrentMediaType(v_idx) }
         .map_err(|e| format!("读取解码视频格式失败: {e}"))?;
@@ -1810,9 +1822,14 @@ fn stitch_compressed_inner(
     let src_w = ((packed_size >> 32) as u32).max(2);
     let src_h = ((packed_size & 0xFFFF_FFFF) as u32).max(2);
     let packed_fps = unsafe { native_v.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(pack_u64(60, 1));
-    let fps_num = ((packed_fps >> 32) as u32).clamp(15, 60);
+    let fps_num = (packed_fps >> 32) as u32;
     let fps_den = ((packed_fps & 0xFFFF_FFFF) as u32).max(1);
-    let eff_fps = (fps_num / fps_den).clamp(24, 60);
+    let raw_fps = if fps_num > 0 {
+        (fps_num as f64 / fps_den as f64).round() as u32
+    } else {
+        60
+    };
+    let eff_fps = raw_fps.clamp(24, 60);
 
     // Budget bitrate across the combined duration of ALL stitched segments
     let total_dur: f64 = segments.iter().map(|(s, e)| (e - s).max(0.2)).sum::<f64>().max(1.0);
@@ -1842,14 +1859,17 @@ fn stitch_compressed_inner(
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
             .map_err(|e| e.to_string())?;
         dec_v
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| e.to_string())?;
+        dec_v
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(|e| e.to_string())?;
         dec_v
             .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))
             .map_err(|e| e.to_string())?;
         reader
             .SetCurrentMediaType(v_idx, None, &dec_v)
-            .map_err(|e| format!("配置硬件缩放 NV12 解码失败: {e}"))?;
+            .map_err(|e| format!("配置硬件缩放 RGB32 解码失败: {e}"))?;
     }
     let actual_v_in = unsafe { reader.GetCurrentMediaType(v_idx) }
         .map_err(|e| format!("读取解码视频格式失败: {e}"))?;
