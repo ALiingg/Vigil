@@ -23,11 +23,13 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateAttributes, MFCreateMediaType, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
+    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
+    MFSampleExtension_CleanPoint,
     MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MFVideoFormat_H264,
     MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    MFVideoTransFunc_709, MFVideoTransFunc_sRGB, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
@@ -1246,11 +1248,11 @@ fn trim_compressed_inner(
     let out_w = (((src_w as f64 * scale) as u32) & !1).max(2);
     let out_h = (((src_h as f64 * scale) as u32) & !1).max(2);
 
-    // Configure reader video output to scaled single-plane RGB32.
-    // Note: Using NV12 across MF SourceReader (with Video Processor scaling, e.g. 1440p -> 1080p)
-    // into MF SinkWriter triggers a classic plane-height offset mismatch (UV plane stays at 1440
-    // rows while SinkWriter reads UV from 1080 rows, tinting the top 2/3 of the frame bright green).
-    // Single-plane RGB32 eliminates Y/UV plane stride/height mismatches completely across AMD/NVIDIA/Intel.
+    // Configure reader video output to native-size RGB32 (never ask SourceReader to resize,
+    // because MF decoders often ignore MF_MT_FRAME_SIZE overrides and emit full native stride
+    // buffers, causing green UV plane offsets or diagonal stride tearing in SinkWriter).
+    // Instead we read exact Lock2D pitch and pack/bilinear-scale into a tightly-packed top-down
+    // RGB32 buffer of exact `out_w x out_h`.
     unsafe {
         let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
         let _ = reader.SetStreamSelection(v_idx, true);
@@ -1264,18 +1266,20 @@ fn trim_compressed_inner(
         dec_v
             .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
             .map_err(|e| e.to_string())?;
-        dec_v
-            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-            .map_err(|e| e.to_string())?;
-        dec_v
-            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))
-            .map_err(|e| e.to_string())?;
         reader
             .SetCurrentMediaType(v_idx, None, &dec_v)
-            .map_err(|e| format!("配置硬件缩放 RGB32 解码失败: {e}"))?;
+            .map_err(|e| format!("配置 RGB32 解码失败: {e}"))?;
     }
     let actual_v_in = unsafe { reader.GetCurrentMediaType(v_idx) }
         .map_err(|e| format!("读取解码视频格式失败: {e}"))?;
+    let dec_packed_size =
+        unsafe { actual_v_in.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(pack_u64(src_w, src_h));
+    let dec_w = ((dec_packed_size >> 32) as u32).max(2);
+    let dec_h = ((dec_packed_size & 0xFFFF_FFFF) as u32).max(2);
+    let dec_default_stride = unsafe { actual_v_in.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+        .map(|v| v as i32)
+        .unwrap_or((dec_w * 4) as i32);
+    let writer_v_in = build_rgb32_writer_input_type(out_w, out_h, eff_fps)?;
 
     // Optional audio decoded to 48kHz stereo 16-bit PCM
     let mut enabled_a_idx = None;
@@ -1359,7 +1363,7 @@ fn trim_compressed_inner(
             }
         }
     }
-    unsafe { writer.SetInputMediaType(out_v_idx, &actual_v_in, enc_params.as_ref()) }
+    unsafe { writer.SetInputMediaType(out_v_idx, &writer_v_in, enc_params.as_ref()) }
         .map_err(|e| format!("绑定压缩视频输入失败: {e}"))?;
 
     // Also set ICodecAPI directly for drivers that prefer post-SetInputMediaType config
@@ -1465,10 +1469,22 @@ fn trim_compressed_inner(
             }
             let base = *base_ts.get_or_insert(ts);
             let shifted = (ts - base).max(0);
+            let sample_dur = unsafe { sample.GetSampleDuration() }
+                .unwrap_or((10_000_000 / eff_fps.max(1)) as i64)
+                .max(1);
+            let packed = repack_rgb32_sample(
+                &sample,
+                dec_w,
+                dec_h,
+                dec_default_stride,
+                out_w,
+                out_h,
+                shifted,
+                sample_dur,
+            )?;
             unsafe {
-                let _ = sample.SetSampleTime(shifted);
                 writer
-                    .WriteSample(out_v_idx, &sample)
+                    .WriteSample(out_v_idx, &packed)
                     .map_err(|e| format!("写入压缩视频帧失败: {e}"))?;
             }
             wrote_any_video = true;
@@ -1861,18 +1877,20 @@ fn stitch_compressed_inner(
         dec_v
             .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
             .map_err(|e| e.to_string())?;
-        dec_v
-            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-            .map_err(|e| e.to_string())?;
-        dec_v
-            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))
-            .map_err(|e| e.to_string())?;
         reader
             .SetCurrentMediaType(v_idx, None, &dec_v)
-            .map_err(|e| format!("配置硬件缩放 RGB32 解码失败: {e}"))?;
+            .map_err(|e| format!("配置 RGB32 解码失败: {e}"))?;
     }
     let actual_v_in = unsafe { reader.GetCurrentMediaType(v_idx) }
         .map_err(|e| format!("读取解码视频格式失败: {e}"))?;
+    let dec_packed_size =
+        unsafe { actual_v_in.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(pack_u64(src_w, src_h));
+    let dec_w = ((dec_packed_size >> 32) as u32).max(2);
+    let dec_h = ((dec_packed_size & 0xFFFF_FFFF) as u32).max(2);
+    let dec_default_stride = unsafe { actual_v_in.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+        .map(|v| v as i32)
+        .unwrap_or((dec_w * 4) as i32);
+    let writer_v_in = build_rgb32_writer_input_type(out_w, out_h, eff_fps)?;
 
     let mut enabled_a_idx = None;
     let mut actual_a_in: Option<IMFMediaType> = None;
@@ -1953,7 +1971,7 @@ fn stitch_compressed_inner(
             }
         }
     }
-    unsafe { writer.SetInputMediaType(out_v_idx, &actual_v_in, enc_params.as_ref()) }
+    unsafe { writer.SetInputMediaType(out_v_idx, &writer_v_in, enc_params.as_ref()) }
         .map_err(|e| format!("绑定压缩视频输入失败: {e}"))?;
 
     let mut out_a_idx: Option<u32> = None;
@@ -2049,10 +2067,19 @@ fn stitch_compressed_inner(
                 if rel_ts + dur_hns > seg_max_rel_end {
                     seg_max_rel_end = rel_ts + dur_hns;
                 }
+                let packed = repack_rgb32_sample(
+                    &sample,
+                    dec_w,
+                    dec_h,
+                    dec_default_stride,
+                    out_w,
+                    out_h,
+                    out_ts,
+                    dur_hns,
+                )?;
                 unsafe {
-                    let _ = sample.SetSampleTime(out_ts);
                     writer
-                        .WriteSample(out_v_idx, &sample)
+                        .WriteSample(out_v_idx, &packed)
                         .map_err(|e| format!("写入压缩拼接视频帧失败: {e}"))?;
                 }
                 total_wrote_video += 1;
@@ -2122,6 +2149,199 @@ fn stitch_compressed_inner(
     }
     unsafe { writer.Finalize() }.map_err(|e| format!("封装压缩拼接 MP4 失败: {e}"))?;
     Ok(())
+}
+
+/// Construct a strictly packed, top-down RGB32 input media type for `IMFSinkWriter`.
+fn build_rgb32_writer_input_type(
+    out_w: u32,
+    out_h: u32,
+    eff_fps: u32,
+) -> Result<IMFMediaType, String> {
+    let mt: IMFMediaType =
+        unsafe { MFCreateMediaType() }.map_err(|e| format!("创建编码输入视频格式失败: {e}"))?;
+    unsafe {
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| e.to_string())?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| e.to_string())?;
+        mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .map_err(|e| e.to_string())?;
+        mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))
+            .map_err(|e| e.to_string())?;
+        mt.SetUINT32(&MF_MT_DEFAULT_STRIDE, out_w * 4)
+            .map_err(|e| e.to_string())?;
+        mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(eff_fps, 1))
+            .map_err(|e| e.to_string())?;
+        mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+            .map_err(|e| e.to_string())?;
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_sRGB.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+    }
+    Ok(mt)
+}
+
+/// Repack (and bilinear-downscale when `src != out`) a decoded RGB32 `IMFSample` into a
+/// tightly-packed, top-down `out_w x out_h` RGB32 `IMFSample` (`stride = out_w * 4`).
+/// Completely isolates `IMFSinkWriter` from `IMFSourceReader` decoder padding/stride quirks.
+#[allow(clippy::too_many_arguments)]
+fn repack_rgb32_sample(
+    sample: &IMFSample,
+    src_w: u32,
+    src_h: u32,
+    default_stride: i32,
+    out_w: u32,
+    out_h: u32,
+    out_ts: i64,
+    out_dur: i64,
+) -> Result<IMFSample, String> {
+    let src_buf = unsafe { sample.ConvertToContiguousBuffer() }
+        .map_err(|e| format!("获取源视频帧缓冲失败: {e}"))?;
+
+    let dst_bytes = (out_w * out_h * 4) as usize;
+    let dst_buf = unsafe { MFCreateMemoryBuffer(dst_bytes as u32) }
+        .map_err(|e| format!("分配输出帧缓冲失败: {e}"))?;
+
+    let mut dst_ptr = std::ptr::null_mut();
+    unsafe { dst_buf.Lock(&mut dst_ptr, None, None) }
+        .map_err(|e| format!("锁定输出帧缓冲失败: {e}"))?;
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_bytes) };
+
+    if let Ok(buf2d) = src_buf.cast::<IMF2DBuffer>() {
+        let mut src_scan0 = std::ptr::null_mut();
+        let mut pitch = 0i32;
+        if let Err(e) = unsafe { buf2d.Lock2D(&mut src_scan0, &mut pitch) } {
+            let _ = unsafe { dst_buf.Unlock() };
+            return Err(format!("Lock2D 失败: {e}"));
+        }
+        // Per MF IMF2DBuffer::Lock2D contract, `src_scan0` ALWAYS points to logical row 0
+        // (even when `pitch < 0`), so row `y` is always `src_scan0.offset(y * pitch)`.
+        scale_or_copy_bgra_scan0(src_scan0, pitch as isize, src_w, src_h, dst_slice, out_w, out_h);
+        let _ = unsafe { buf2d.Unlock2D() };
+    } else {
+        let mut src_ptr = std::ptr::null_mut();
+        let mut cur_len = 0u32;
+        if let Err(e) = unsafe { src_buf.Lock(&mut src_ptr, None, Some(&mut cur_len)) } {
+            let _ = unsafe { dst_buf.Unlock() };
+            return Err(format!("Lock 源缓冲失败: {e}"));
+        }
+        let stride = default_stride as isize;
+        let abs_stride = stride.unsigned_abs();
+        let needed = abs_stride.saturating_mul(src_h as usize);
+        if (cur_len as usize) >= needed && !src_ptr.is_null() {
+            let scan0 = if stride < 0 {
+                unsafe { src_ptr.add((src_h as usize - 1) * abs_stride) }
+            } else {
+                src_ptr
+            };
+            scale_or_copy_bgra_scan0(scan0, stride, src_w, src_h, dst_slice, out_w, out_h);
+        } else {
+            dst_slice.fill(0);
+        }
+        let _ = unsafe { src_buf.Unlock() };
+    }
+
+    let _ = unsafe { dst_buf.Unlock() };
+    unsafe { dst_buf.SetCurrentLength(dst_bytes as u32) }
+        .map_err(|e| format!("设置输出缓冲长度失败: {e}"))?;
+
+    let out_sample = unsafe { MFCreateSample() }.map_err(|e| format!("创建输出样本失败: {e}"))?;
+    unsafe {
+        out_sample
+            .AddBuffer(&dst_buf)
+            .map_err(|e| format!("附加输出缓冲失败: {e}"))?;
+        let _ = out_sample.SetSampleTime(out_ts);
+        let _ = out_sample.SetSampleDuration(out_dur);
+    }
+    Ok(out_sample)
+}
+
+/// High-speed fixed-point bilinear downscale (or exact row copy when dimensions match)
+/// from `scan0` (row 0 pointer) with signed row `pitch` into a tightly-packed top-down BGRA slice.
+fn scale_or_copy_bgra_scan0(
+    src_scan0: *const u8,
+    pitch: isize,
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+) {
+    if src_w == dst_w && src_h == dst_h {
+        let row_bytes = (dst_w * 4) as usize;
+        for y in 0..dst_h as isize {
+            let srow = unsafe { src_scan0.offset(y * pitch) };
+            let drow = &mut dst[(y as usize) * row_bytes..(y as usize + 1) * row_bytes];
+            unsafe {
+                std::ptr::copy_nonoverlapping(srow, drow.as_mut_ptr(), row_bytes);
+            }
+        }
+        return;
+    }
+
+    // Precompute horizontal bilinear LUT (8-bit fixed-point weights)
+    let sw_max = (src_w - 1) as usize;
+    let sh_max = (src_h - 1) as isize;
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(dst_w as usize);
+    let x_scale = ((src_w as f64) / (dst_w as f64)) * 256.0;
+    for dx in 0..dst_w {
+        let sx_fp = ((dx as f64 + 0.5) * x_scale - 128.0).max(0.0);
+        let xi = (sx_fp as usize) >> 8;
+        let x0 = xi.min(sw_max);
+        let x1 = (x0 + 1).min(sw_max);
+        let fx = if x0 == x1 { 0 } else { (sx_fp as u32) & 0xFF };
+        x_lut.push((x0 * 4, x1 * 4, fx));
+    }
+
+    let y_scale = ((src_h as f64) / (dst_h as f64)) * 256.0;
+    let dst_row_bytes = (dst_w * 4) as usize;
+    for dy in 0..dst_h {
+        let sy_fp = ((dy as f64 + 0.5) * y_scale - 128.0).max(0.0);
+        let yi = (sy_fp as isize) >> 8;
+        let y0 = yi.min(sh_max);
+        let y1 = (y0 + 1).min(sh_max);
+        let fy = if y0 == y1 { 0 } else { (sy_fp as u32) & 0xFF };
+        let ify = 256 - fy;
+
+        let r0 = unsafe { src_scan0.offset(y0 * pitch) };
+        let r1 = unsafe { src_scan0.offset(y1 * pitch) };
+        let drow = &mut dst[(dy as usize) * dst_row_bytes..(dy as usize + 1) * dst_row_bytes];
+
+        for (dx, &(ox0, ox1, fx)) in x_lut.iter().enumerate() {
+            let ifx = 256 - fx;
+            let w00 = ifx * ify;
+            let w10 = fx * ify;
+            let w01 = ifx * fy;
+            let w11 = fx * fy;
+            let dp = dx * 4;
+            unsafe {
+                let p00 = r0.add(ox0);
+                let p10 = r0.add(ox1);
+                let p01 = r1.add(ox0);
+                let p11 = r1.add(ox1);
+                drow[dp] = ((*p00 as u32 * w00
+                    + *p10 as u32 * w10
+                    + *p01 as u32 * w01
+                    + *p11 as u32 * w11
+                    + 32768)
+                    >> 16) as u8;
+                drow[dp + 1] = ((*p00.add(1) as u32 * w00
+                    + *p10.add(1) as u32 * w10
+                    + *p01.add(1) as u32 * w01
+                    + *p11.add(1) as u32 * w11
+                    + 32768)
+                    >> 16) as u8;
+                drow[dp + 2] = ((*p00.add(2) as u32 * w00
+                    + *p10.add(2) as u32 * w10
+                    + *p01.add(2) as u32 * w01
+                    + *p11.add(2) as u32 * w11
+                    + 32768)
+                    >> 16) as u8;
+                drow[dp + 3] = 0xFF;
+            }
+        }
+    }
 }
 
 fn downscale_bgra(
