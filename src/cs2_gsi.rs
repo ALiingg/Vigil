@@ -302,19 +302,59 @@ pub fn ensure_gsi_config_installed() -> Vec<PathBuf> {
     );
 
     for cfg_dir in discover_cs2_cfg_dirs() {
-        let target = cfg_dir.join("gamestate_integration_vigil.cfg");
-        let needs_write = fs::read_to_string(&target)
-            .map(|s| s != cfg_content)
-            .unwrap_or(true);
-        if needs_write {
-            if fs::write(&target, &cfg_content).is_ok() {
-                installed.push(target);
-            }
-        } else {
-            installed.push(target);
+        if let Some(p) = write_gsi_cfg(&cfg_dir, &cfg_content) {
+            installed.push(p);
         }
     }
     installed
+}
+
+/// Install `gamestate_integration_vigil.cfg` inside a user-selected CS2 root or `cfg` directory.
+pub fn ensure_gsi_config_in_dir(selected_dir: &std::path::Path) -> Option<PathBuf> {
+    let cfg_content = format!(
+        r#""Vigil CS2 Game State Integration"
+{{
+    "uri" "http://127.0.0.1:{CS2_GSI_PORT}/cs2-gsi"
+    "timeout" "5.0"
+    "buffer" "0.1"
+    "throttle" "0.2"
+    "heartbeat" "5.0"
+    "data"
+    {{
+        "provider"            "1"
+        "map"                 "1"
+        "round"               "1"
+        "player_id"           "1"
+        "player_state"        "1"
+        "player_match_stats"  "1"
+    }}
+}}
+"#
+    );
+    let candidates = [
+        selected_dir.join("game").join("csgo").join("cfg"),
+        selected_dir.join("csgo").join("cfg"),
+        selected_dir.to_path_buf(),
+    ];
+    for cand in candidates {
+        if cand.is_dir() {
+            if let Some(p) = write_gsi_cfg(&cand, &cfg_content) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn write_gsi_cfg(cfg_dir: &std::path::Path, cfg_content: &str) -> Option<PathBuf> {
+    let target = cfg_dir.join("gamestate_integration_vigil.cfg");
+    let needs_write = fs::read_to_string(&target)
+        .map(|s| s != cfg_content)
+        .unwrap_or(true);
+    if needs_write {
+        fs::write(&target, cfg_content).ok()?;
+    }
+    Some(target)
 }
 
 fn discover_cs2_cfg_dirs() -> Vec<PathBuf> {

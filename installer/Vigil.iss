@@ -1,5 +1,5 @@
 #define MyAppName "Vigil"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "Vigil"
 #define MyAppExeName "Vigil.exe"
 
@@ -11,6 +11,9 @@ AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={localappdata}\{#MyAppName}
 DefaultGroupName={#MyAppName}
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
+DisableDirPage=auto
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
@@ -56,6 +59,7 @@ var
 begin
   // Gracefully stop any running Vigil instance before overwriting Vigil.exe
   Exec('taskkill.exe', '/F /IM Vigil.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(450);
   Result := True;
 end;
 

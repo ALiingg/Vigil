@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -63,8 +64,11 @@ const PRESETS: &[GamePreset] = &[
         steam_folder: Some("Escape from Tarkov"),
         extra_paths: &[
             "Battlestate Games\\EFT",
+            "Battlestate Games\\EFT (live)",
             "Battlestate Games\\Escape from Tarkov",
+            "BsgLauncher\\EFT",
             "EFT",
+            "Escape from Tarkov",
         ],
     },
     GamePreset {
@@ -75,6 +79,7 @@ const PRESETS: &[GamePreset] = &[
         steam_folder: Some("Tom Clancy's Rainbow Six Siege"),
         extra_paths: &[
             "Ubisoft\\Ubisoft Game Launcher\\games\\Tom Clancy's Rainbow Six Siege",
+            "Ubisoft Game Launcher\\games\\Tom Clancy's Rainbow Six Siege",
             "Tom Clancy's Rainbow Six Siege",
         ],
     },
@@ -307,10 +312,17 @@ fn discover_steam_common_dirs() -> Vec<PathBuf> {
     roots
 }
 
-/// Auto-scan local drives and Steam libraries for all supported games.
-pub fn scan_supported_games(custom_tarkov_log: &str) -> Vec<SupportedGameInfo> {
+/// Auto-scan local drives and Steam libraries for all supported games, honoring manual overrides first.
+pub fn scan_supported_games(
+    custom_tarkov_log: &str,
+    custom_r6_dir: &str,
+    custom_game_paths: &HashMap<String, String>,
+) -> Vec<SupportedGameInfo> {
     let steam_commons = discover_steam_common_dirs();
-    let drives = ["C:\\", "D:\\", "E:\\", "F:\\", "G:\\"];
+    let drives: Vec<String> = (b'C'..=b'Z')
+        .map(|ch| format!("{}:\\", ch as char))
+        .filter(|d| Path::new(d).exists())
+        .collect();
     let tarkov_logs = if !custom_tarkov_log.trim().is_empty() {
         custom_tarkov_log.trim().to_string()
     } else {
@@ -322,18 +334,34 @@ pub fn scan_supported_games(custom_tarkov_log: &str) -> Vec<SupportedGameInfo> {
     for preset in PRESETS {
         let mut matched_path = String::new();
 
+        // 0. Honor explicit user-configured directory for this game first
+        if let Some(manual) = custom_game_paths.get(preset.id) {
+            let trimmed = manual.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                matched_path = trimmed.to_string();
+            }
+        }
+        if matched_path.is_empty() && preset.id == "r6siege" {
+            let trimmed = custom_r6_dir.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                matched_path = trimmed.to_string();
+            }
+        }
+
         // 1. Check Steam libraries
-        if let Some(folder) = preset.steam_folder {
-            for common in &steam_commons {
-                let cand = common.join(folder);
-                if cand.exists() {
-                    matched_path = cand.to_string_lossy().to_string();
-                    break;
+        if matched_path.is_empty() {
+            if let Some(folder) = preset.steam_folder {
+                for common in &steam_commons {
+                    let cand = common.join(folder);
+                    if cand.exists() {
+                        matched_path = cand.to_string_lossy().to_string();
+                        break;
+                    }
                 }
             }
         }
 
-        // 2. Check common drive roots & Program Files
+        // 2. Check common drive roots & Program Files across all existing drives
         if matched_path.is_empty() {
             'outer: for rel in preset.extra_paths {
                 for drv in &drives {
@@ -730,7 +758,8 @@ impl SmartMatchDetector {
         if self.tarkov_log_file.as_ref() != Some(&latest) {
             let len = fs::metadata(&latest).ok()?.len();
             self.tarkov_log_file = Some(latest.clone());
-            self.tarkov_offset = len.saturating_sub(65_536);
+            // Scan up to last 512 KB on first attach so configuring path mid-raid still detects GameStarted!
+            self.tarkov_offset = len.saturating_sub(512 * 1024);
         }
 
         let mut file = File::open(&latest).ok()?;

@@ -1122,10 +1122,16 @@ impl ClipLiteApp {
 
         match self.engine.update_config(cfg) {
             Ok(()) => {
-                self.draft = self.engine.snapshot().config;
+                self.supported_games = self.engine.rescan_supported_games();
+                let detect_msg = self.engine.detect_and_start_if_in_game();
                 self.snap = self.engine.snapshot();
+                self.draft = self.snap.config.clone();
                 self.recordings = self.engine.recordings();
-                self.notice = "设置已保存".into();
+                self.notice = if let Some(msg) = detect_msg {
+                    format!("设置已保存 · {msg}").into()
+                } else {
+                    "设置已保存".into()
+                };
             }
             Err(e) => {
                 self.notice = format!("保存失败：{e}").into();
@@ -2433,6 +2439,91 @@ impl ClipLiteApp {
                         }
                     }
                     this.notice = format!("已选择目录：{folder}（点击「保存设置」生效）").into();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Pick & immediately save a manual directory for any supported game, sync game-specific
+    /// detectors (Tarkov Logs / R6 MatchReplay / CS2 GSI), add its exe to watchlist, and run an
+    /// immediate in-game detection so recording starts right away if the user is already in-match.
+    fn browse_game_path(
+        &mut self,
+        game_id: String,
+        display_name: String,
+        exe_name: String,
+        current_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = format!("选择 {display_name} 游戏目录");
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { picker::pick_folder_blocking(&title, &current_path) })
+                .await;
+            if let Some(folder) = picked {
+                let _ = this.update_in(cx, |this, win, cx| {
+                    let mut cfg = this.engine.snapshot().config;
+                    cfg.custom_game_paths
+                        .insert(game_id.clone(), folder.clone());
+
+                    let mut extra_hint = String::new();
+                    if game_id == "tarkov" {
+                        let base = std::path::PathBuf::from(&folder);
+                        let resolved_logs = if base.join("build").join("Logs").exists() {
+                            base.join("build").join("Logs").to_string_lossy().to_string()
+                        } else if base.join("Logs").exists() {
+                            base.join("Logs").to_string_lossy().to_string()
+                        } else {
+                            folder.clone()
+                        };
+                        cfg.tarkov_log_dir = resolved_logs.clone();
+                        this.input_tarkov_log.update(cx, |s, cx| {
+                            s.set_value(resolved_logs, win, cx);
+                        });
+                    } else if game_id == "r6siege" {
+                        cfg.r6_dir = folder.clone();
+                        this.input_r6_dir.update(cx, |s, cx| {
+                            s.set_value(folder.clone(), win, cx);
+                        });
+                    } else if game_id == "cs2" {
+                        if let Some(cfg_file) = crate::cs2_gsi::ensure_gsi_config_in_dir(
+                            std::path::Path::new(&folder),
+                        ) {
+                            extra_hint = format!(
+                                "，已写入 CS2 GSI 配置（{}）",
+                                cfg_file.file_name().and_then(|n| n.to_str()).unwrap_or("cfg")
+                            );
+                        }
+                    }
+
+                    if !cfg
+                        .game_watchlist
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case(&exe_name))
+                    {
+                        cfg.game_watchlist.push(exe_name.clone());
+                    }
+
+                    match this.engine.update_config(cfg) {
+                        Ok(()) => {
+                            this.supported_games = this.engine.rescan_supported_games();
+                            let detect_msg = this.engine.detect_and_start_if_in_game();
+                            this.snap = this.engine.snapshot();
+                            this.draft = this.snap.config.clone();
+                            this.notice = if let Some(msg) = detect_msg {
+                                format!("已设置 {display_name} 路径{extra_hint} · {msg}").into()
+                            } else {
+                                format!("已设置 {display_name} 路径：{folder}{extra_hint}（已加入自动监控）").into()
+                            };
+                        }
+                        Err(e) => {
+                            this.notice = format!("保存游戏目录失败：{e}").into();
+                        }
+                    }
                     cx.notify();
                 });
             }
@@ -5965,12 +6056,18 @@ impl ClipLiteApp {
                                                         added += 1;
                                                     }
                                                 }
+                                                let detect_msg =
+                                                    this.engine.detect_and_start_if_in_game();
                                                 this.snap = this.engine.snapshot();
                                                 this.draft = this.snap.config.clone();
-                                                this.notice = format!(
-                                                    "已将本机检测到的 {added} 款游戏加入自动监控名单"
-                                                )
-                                                .into();
+                                                this.notice = if let Some(msg) = detect_msg {
+                                                    format!("已监控 {added} 款游戏 · {msg}").into()
+                                                } else {
+                                                    format!(
+                                                        "已将本机检测到的 {added} 款游戏加入自动监控名单"
+                                                    )
+                                                    .into()
+                                                };
                                                 cx.notify();
                                             })),
                                     )
@@ -6007,12 +6104,17 @@ impl ClipLiteApp {
                             .items_center()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child(div().w(px(175.)).child("游戏"))
-                            .child(div().w(px(135.)).child("对局识别方式"))
-                            .child(div().flex_1().child("自动匹配路径"))
-                            .child(div().w(px(84.)).text_right().child("操作")),
+                            .gap_3()
+                            .child(div().w(px(188.)).flex_shrink_0().child("游戏"))
+                            .child(div().w(px(168.)).flex_shrink_0().child("对局识别方式"))
+                            .child(div().flex_1().min_w_0().child("游戏目录（支持手动设置）"))
+                            .child(div().w(px(154.)).flex_shrink_0().text_right().child("操作")),
                     )
                     .children(filtered_supported.into_iter().enumerate().map(|(idx, g)| {
+                        let game_id = g.id.clone();
+                        let game_name = g.display_name.clone();
+                        let exe_for_path = g.exe_name.clone();
+                        let cur_path = g.matched_path.clone();
                         let exe_add = g.exe_name.clone();
                         let row_hover = p.row_hover;
                         let in_watch = self
@@ -6031,15 +6133,17 @@ impl ClipLiteApp {
                             .hover(move |s| s.bg(row_hover))
                             .flex()
                             .items_center()
+                            .gap_3()
                             .text_xs()
                             .child(
                                 div()
-                                    .w(px(175.))
+                                    .w(px(188.))
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
                                     .truncate()
-                                    .child(div().size(px(6.)).rounded_full().bg(if g.installed {
+                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(if g.installed {
                                         p.success
                                     } else {
                                         p.border
@@ -6057,19 +6161,21 @@ impl ClipLiteApp {
                                     ),
                             )
                             .child(
-                                div().w(px(135.)).flex().child(
+                                div().w(px(168.)).flex_shrink_0().flex().child(
                                     div()
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded(px(4.))
                                         .bg(p.pill_bg)
                                         .text_color(p.text_secondary)
+                                        .truncate()
                                         .child(g.detector.badge()),
                                 ),
                             )
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .truncate()
                                     .text_color(if g.installed {
                                         p.text_secondary
@@ -6083,20 +6189,49 @@ impl ClipLiteApp {
                                     }),
                             )
                             .child(
-                                div().w(px(84.)).flex().justify_end().child(
-                                    Button::new(("add-sup", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label(if in_watch { "已监控" } else { "加入监控" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ =
-                                                this.engine.add_watchlist_game(exe_add.clone());
-                                            this.snap = this.engine.snapshot();
-                                            this.draft = this.snap.config.clone();
-                                            this.notice = format!("已加入监控：{exe_add}").into();
-                                            cx.notify();
-                                        })),
-                                ),
+                                div()
+                                    .w(px(154.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(("set-path-sup", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if g.installed { "改路径" } else { "设置路径" })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.browse_game_path(
+                                                    game_id.clone(),
+                                                    game_name.clone(),
+                                                    exe_for_path.clone(),
+                                                    cur_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("add-sup", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if in_watch { "已监控" } else { "加入监控" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ =
+                                                    this.engine.add_watchlist_game(exe_add.clone());
+                                                let detect_msg =
+                                                    this.engine.detect_and_start_if_in_game();
+                                                this.snap = this.engine.snapshot();
+                                                this.draft = this.snap.config.clone();
+                                                this.notice = if let Some(msg) = detect_msg {
+                                                    format!("已加入监控：{exe_add} · {msg}").into()
+                                                } else {
+                                                    format!("已加入监控：{exe_add}").into()
+                                                };
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                     })),
             )
@@ -8544,7 +8679,7 @@ impl Render for ClipLiteApp {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child("v0.2.0")
+                            .child(concat!("v", env!("CARGO_PKG_VERSION")))
                             .child(format!("引擎 {}", self.snap.active_encoder))
                             .child(format!(
                                 "录像 {} 个 · {}",

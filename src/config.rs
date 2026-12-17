@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -107,6 +108,9 @@ pub struct AppConfig {
     pub lobby_grace_sec: u32,
     pub tarkov_log_dir: String,
     pub r6_dir: String,
+    /// User-specified installation / data directories keyed by supported game id (e.g. "tarkov", "r6siege", "cs2").
+    #[serde(default)]
+    pub custom_game_paths: HashMap<String, String>,
     pub stop_grace_sec: u32,
     pub dark_mode: bool,
     #[serde(default = "default_theme_preset")]
@@ -164,6 +168,7 @@ impl Default for AppConfig {
             r6_dir: crate::match_detector::default_r6_dir()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),
+            custom_game_paths: HashMap::new(),
             stop_grace_sec: 15,
             dark_mode: true,
             theme_preset: default_theme_preset(),

@@ -34,6 +34,7 @@ enum IpcRequest {
     RemoveWatch(String),
     SupportedGames,
     RescanGames,
+    DetectNow,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,6 +43,7 @@ enum IpcResponse {
     Recordings(Vec<RecordingItem>),
     Processes(Vec<WindowProcess>),
     SupportedGames(Vec<SupportedGameInfo>),
+    DetectStatus(Option<String>),
     Ok,
     Err(String),
 }
@@ -128,6 +130,9 @@ fn handle_conn(mut stream: TcpStream, engine: &RecorderEngine, expected_secret: 
             },
             IpcRequest::SupportedGames => IpcResponse::SupportedGames(engine.supported_games()),
             IpcRequest::RescanGames => IpcResponse::SupportedGames(engine.rescan_supported_games()),
+            IpcRequest::DetectNow => {
+                IpcResponse::DetectStatus(engine.detect_and_start_if_in_game())
+            }
         },
         _ => IpcResponse::Err("unauthorized".into()),
     };
@@ -257,6 +262,13 @@ impl RemoteEngine {
         match self.call(IpcRequest::RescanGames) {
             Ok(IpcResponse::SupportedGames(v)) => v,
             _ => Vec::new(),
+        }
+    }
+
+    pub fn detect_and_start_if_in_game(&self) -> Option<String> {
+        match self.call(IpcRequest::DetectNow) {
+            Ok(IpcResponse::DetectStatus(msg)) => msg,
+            _ => None,
         }
     }
 }

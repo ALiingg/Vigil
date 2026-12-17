@@ -62,7 +62,11 @@ impl RecorderEngine {
         let (recordings, storage_info) =
             storage::scan_recordings(&config.output_dir, config.max_storage_gb);
         let processes = watcher::list_window_processes();
-        let supported = match_detector::scan_supported_games(&config.tarkov_log_dir);
+        let supported = match_detector::scan_supported_games(
+            &config.tarkov_log_dir,
+            &config.r6_dir,
+            &config.custom_game_paths,
+        );
 
         let inner = Arc::new(Mutex::new(EngineInner {
             config,
@@ -570,11 +574,17 @@ impl RecorderEngine {
         new_cfg.save()?;
         let _ = storage::ensure_output_dir(&new_cfg.output_dir);
         let (recs, info) = storage::scan_recordings(&new_cfg.output_dir, new_cfg.max_storage_gb);
+        let supported = match_detector::scan_supported_games(
+            &new_cfg.tarkov_log_dir,
+            &new_cfg.r6_dir,
+            &new_cfg.custom_game_paths,
+        );
         let trigger_threshold = new_cfg.auto_cloud_upload == AutoCloudUploadMode::WhenOverThreshold;
         if let Ok(mut st) = self.inner.lock() {
             st.config = new_cfg;
             st.cached_recordings = recs;
             st.cached_storage = info;
+            st.cached_supported = supported;
         }
         if trigger_threshold {
             self.spawn_auto_cloud_sync(None);
@@ -731,15 +741,93 @@ impl RecorderEngine {
     }
 
     pub fn rescan_supported_games(&self) -> Vec<SupportedGameInfo> {
-        let log_dir = self
+        let (log_dir, r6_dir, custom_paths) = self
             .inner
             .lock()
-            .map(|st| st.config.tarkov_log_dir.clone())
+            .map(|st| {
+                (
+                    st.config.tarkov_log_dir.clone(),
+                    st.config.r6_dir.clone(),
+                    st.config.custom_game_paths.clone(),
+                )
+            })
             .unwrap_or_default();
-        let scanned = match_detector::scan_supported_games(&log_dir);
+        let scanned = match_detector::scan_supported_games(&log_dir, &r6_dir, &custom_paths);
         if let Ok(mut st) = self.inner.lock() {
             st.cached_supported = scanned.clone();
         }
         scanned
+    }
+
+    /// Immediately probe running processes & match state right after configuring a game path
+    /// or saving settings. If a monitored game is already in-match (or full-session auto-record
+    /// is enabled), start recording immediately without waiting for the background poll interval.
+    pub fn detect_and_start_if_in_game(&self) -> Option<String> {
+        let procs = watcher::list_window_processes();
+        let (start_req, status_msg) = {
+            let Ok(mut st) = self.inner.lock() else {
+                return None;
+            };
+            st.cached_processes = procs.clone();
+            if st.session.is_some() {
+                return Some(format!("当前已在录制中：{}", st.active_game));
+            }
+            if !st.config.auto_record {
+                return None;
+            }
+            let matched = watcher::find_matching_game(
+                &procs,
+                &st.config.game_watchlist,
+                st.config.auto_detect_fullscreen,
+            );
+            let Some(game) = matched else {
+                return None;
+            };
+            st.last_game_seen = Some(Instant::now());
+
+            let (should_record_now, label) = if st.config.smart_match_only {
+                let mut detector = SmartMatchDetector::new();
+                let eval = detector.evaluate(
+                    &game.exe_name,
+                    game.pid,
+                    game.hwnd,
+                    &st.config.tarkov_log_dir,
+                    &st.config.r6_dir,
+                    0, // immediate probe: no artificial start delay when user explicitly configured mid-game
+                    st.config.lobby_grace_sec,
+                );
+                st.match_state = eval.status_label.clone();
+                (eval.in_match, eval.status_label)
+            } else {
+                let lbl = format!("全程录制 ({})", game.exe_name);
+                st.match_state = lbl.clone();
+                (true, lbl)
+            };
+
+            if should_record_now {
+                let hwnd = match st.config.capture_mode {
+                    CaptureMode::GameWindow => Some(game.hwnd),
+                    CaptureMode::Monitor => None,
+                };
+                (
+                    Some((game.exe_name.clone(), hwnd)),
+                    format!("检测到 {} 正在游戏中（{}），已立即开始录制！", game.exe_name, label),
+                )
+            } else {
+                (
+                    None,
+                    format!("检测到 {} 正在运行（{}），进入对局后将立即开录", game.exe_name, label),
+                )
+            }
+        };
+
+        if let Some((exe, hwnd)) = start_req {
+            match self.start_recording_internal(exe.clone(), hwnd, false) {
+                Ok(_) => Some(status_msg),
+                Err(e) => Some(format!("检测到 {exe} 正在游戏中，但启动录制失败：{e}")),
+            }
+        } else {
+            Some(status_msg)
+        }
     }
 }
