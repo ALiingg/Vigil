@@ -1,7 +1,8 @@
 #define MyAppName "Vigil"
-#define MyAppVersion "0.2.3"
+#define MyAppVersion "0.2.4"
 #define MyAppPublisher "Vigil"
-#define MyAppExeName "Vigil.exe"
+#define MyAppExeName "VigilRecorder.exe"
+#define LegacyExeName "Vigil.exe"
 
 [Setup]
 ; Same AppId as Vigil-Setup so Windows recognizes this as an in-place upgrade,
@@ -40,23 +41,33 @@ RestartApplications=no
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[InstallDelete]
+Type: files; Name: "{app}\{#LegacyExeName}"
+
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "Vigil 游戏高光录制与剪辑"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "Vigil 游戏高光录制与剪辑"; Check: DesktopIconExists
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifsilent
 
 [Code]
+function DesktopIconExists(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{autodesktop}\{#MyAppName}.lnk'));
+end;
+
 function InitializeSetup(): Boolean;
 var
   ResultCode: Integer;
 begin
-  // Stop any running Vigil tray/UI process and wait briefly for file handle release
-  Exec('taskkill.exe', '/F /IM Vigil.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Stop any running Vigil tray/UI process (current or legacy Vigil.exe) and wait for file handle release
+  Exec('taskkill.exe', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM {#LegacyExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(500);
   Result := True;
 end;

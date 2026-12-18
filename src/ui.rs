@@ -412,6 +412,13 @@ pub struct ClipLiteApp {
     upload_sent_bytes: Arc<std::sync::atomic::AtomicU64>,
     upload_total_bytes: u64,
     upload_started_at: Option<Instant>,
+    pending_batch_offload: bool,
+    batch_offloading: bool,
+    batch_offload_cancel: Arc<std::sync::atomic::AtomicBool>,
+    batch_offload_done: usize,
+    batch_offload_total: usize,
+    batch_offload_freed_bytes: u64,
+    batch_offload_current_name: String,
     input_trim_start: Entity<InputState>,
     input_trim_end: Entity<InputState>,
     input_share_url: Entity<InputState>,
@@ -808,6 +815,13 @@ impl ClipLiteApp {
             upload_sent_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             upload_total_bytes: 0,
             upload_started_at: None,
+            pending_batch_offload: false,
+            batch_offloading: false,
+            batch_offload_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            batch_offload_done: 0,
+            batch_offload_total: 0,
+            batch_offload_freed_bytes: 0,
+            batch_offload_current_name: String::new(),
             input_trim_start,
             input_trim_end,
             input_share_url,
@@ -2155,7 +2169,7 @@ impl ClipLiteApp {
                     .await;
                 let keep = this
                     .update(cx, |this, cx| {
-                        if this.uploading {
+                        if this.uploading || this.batch_offloading {
                             cx.notify();
                             true
                         } else {
@@ -2387,6 +2401,282 @@ impl ClipLiteApp {
                     Err(e) => {
                         this.notice = format!("上传失败：{e}").into();
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn eligible_batch_offload_stats(&self) -> (usize, u64) {
+        self.recordings
+            .iter()
+            .filter(|rec| {
+                !rec.is_favorite
+                    && rec.size_bytes >= 1_048_576
+                    && !(self.snap.recording
+                        && self.snap.active_file.eq_ignore_ascii_case(&rec.path))
+            })
+            .fold((0usize, 0u64), |(cnt, bytes), r| {
+                (cnt + 1, bytes.saturating_add(r.size_bytes))
+            })
+    }
+
+    fn eligible_batch_offload_items(&self) -> Vec<RecordingItem> {
+        let mut items: Vec<RecordingItem> = self
+            .recordings
+            .iter()
+            .filter(|rec| {
+                !rec.is_favorite
+                    && rec.size_bytes >= 1_048_576
+                    && !(self.snap.recording
+                        && self.snap.active_file.eq_ignore_ascii_case(&rec.path))
+            })
+            .cloned()
+            .collect();
+        // Oldest -> newest so oldest recordings offload and free space first
+        items.sort_by_key(|r| r.modified_unix);
+        items
+    }
+
+    fn start_batch_upload_and_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.uploading || self.batch_offloading {
+            self.notice = "当前有上传任务正在进行，请稍候".into();
+            cx.notify();
+            return;
+        }
+        self.pending_batch_offload = false;
+        self.save_settings(cx);
+
+        let cfg = self.snap.config.clone();
+        match cfg.share_provider {
+            ShareProvider::GoogleDrive => {
+                if !gdrive::is_connected() {
+                    self.notice = "请先在「设置 → 在线分享」连接你的 Google 账号".into();
+                    cx.notify();
+                    return;
+                }
+            }
+            ShareProvider::CustomServer => {
+                if cfg.share_server_url.trim().is_empty()
+                    || cfg.share_server_token.trim().is_empty()
+                {
+                    self.notice =
+                        "请先填写自建 Vigil Share 服务器地址与个人 API Token".into();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        let _ = self.engine.refresh_recordings();
+        self.recordings = self.engine.recordings();
+        self.snap = self.engine.snapshot();
+
+        let items = self.eligible_batch_offload_items();
+        if items.is_empty() {
+            self.notice = "本地没有可上传并删除的未收藏视频".into();
+            cx.notify();
+            return;
+        }
+
+        let total_count = items.len();
+        let total_bytes_all: u64 = items.iter().map(|r| r.size_bytes).sum();
+        self.uploading = true;
+        self.batch_offloading = true;
+        self.batch_offload_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.batch_offload_done = 0;
+        self.batch_offload_total = total_count;
+        self.batch_offload_freed_bytes = 0;
+        self.batch_offload_current_name = items[0].filename.clone();
+        self.upload_sent_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.upload_total_bytes = items[0].size_bytes;
+        self.upload_started_at = Some(Instant::now());
+        self.notice = format!(
+            "开始一键上传并清理：共 {total_count} 个未收藏视频（{}）...",
+            storage::format_bytes(total_bytes_all)
+        )
+        .into();
+        self.start_upload_progress_ticker(window, cx);
+        cx.notify();
+
+        let sent_counter = self.upload_sent_bytes.clone();
+        let cancel_flag = self.batch_offload_cancel.clone();
+        let engine = self.engine.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut deleted_count: usize = 0;
+            let mut uploaded_only_count: usize = 0;
+            let mut freed_bytes: u64 = 0;
+            let mut stopped_by_user = false;
+            let mut failed_info: Option<(String, String)> = None;
+
+            for (idx, item) in items.into_iter().enumerate() {
+                if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    stopped_by_user = true;
+                    break;
+                }
+
+                // Re-check live recording state before touching each file
+                let live_snap = engine.snapshot();
+                if live_snap.recording && live_snap.active_file.eq_ignore_ascii_case(&item.path) {
+                    continue;
+                }
+                if !std::path::Path::new(&item.path).is_file() {
+                    continue;
+                }
+
+                let file_size = std::fs::metadata(&item.path)
+                    .map(|m| m.len())
+                    .unwrap_or(item.size_bytes);
+                let cur_name = item.filename.clone();
+                let cur_path = item.path.clone();
+                sent_counter.store(0, std::sync::atomic::Ordering::Relaxed);
+
+                let _ = this.update_in(cx, |this, _win, cx| {
+                    this.uploading_path = Some(cur_path.clone());
+                    this.upload_total_bytes = file_size;
+                    this.upload_started_at = Some(Instant::now());
+                    this.batch_offload_current_name = cur_name.clone();
+                    this.notice = format!(
+                        "正在一键上传 ({}/{})：{}...",
+                        idx + 1,
+                        total_count,
+                        cur_name
+                    )
+                    .into();
+                    cx.notify();
+                });
+
+                let cfg_bg = cfg.clone();
+                let path_bg = item.path.clone();
+                let counter_bg = sent_counter.clone();
+                let upload_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        match cfg_bg.share_provider {
+                            ShareProvider::GoogleDrive => {
+                                let favorites = storage::load_favorites();
+                                gdrive::upload_video_and_share_with_progress(
+                                    &cfg_bg.gdrive_client_id,
+                                    &cfg_bg.gdrive_client_secret,
+                                    &cfg_bg.gdrive_folder_name,
+                                    cfg_bg.gdrive_max_storage_gb,
+                                    &path_bg,
+                                    &favorites,
+                                    Some(counter_bg),
+                                )
+                                .map(|_| ())
+                            }
+                            ShareProvider::CustomServer => {
+                                uploader::upload_clip_to_server_with_progress(
+                                    &cfg_bg.share_server_url,
+                                    &cfg_bg.share_server_token,
+                                    &path_bg,
+                                    Some(counter_bg),
+                                )
+                                .map(|_| ())
+                            }
+                        }
+                    })
+                    .await;
+
+                match upload_res {
+                    Ok(()) => {
+                        storage::mark_uploaded(&item.filename);
+
+                        // Close preview player handle if this exact file is currently open
+                        let del_path = item.path.clone();
+                        let _ = this.update_in(cx, |this, _win, _cx| {
+                            let is_selected = this
+                                .selected_clip
+                                .as_ref()
+                                .is_some_and(|s| s.path.eq_ignore_ascii_case(&del_path));
+                            if is_selected {
+                                this.preview_gen = this.preview_gen.wrapping_add(1);
+                                this.preview_playing = false;
+                                this.preview_player = None;
+                                this.preview_image = None;
+                                this.selected_clip = None;
+                            }
+                        });
+
+                        let del_p_bg = item.path.clone();
+                        let eng_bg = engine.clone();
+                        let (del_ok, fresh_recs, fresh_snap) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let ok = storage::delete_recording(&del_p_bg).is_ok();
+                                eng_bg.refresh_recordings();
+                                let recs = eng_bg.recordings();
+                                let snap = eng_bg.snapshot();
+                                (ok, recs, snap)
+                            })
+                            .await;
+                        if del_ok {
+                            deleted_count += 1;
+                            freed_bytes = freed_bytes.saturating_add(file_size);
+                        } else {
+                            uploaded_only_count += 1;
+                        }
+                        let done_now = deleted_count + uploaded_only_count;
+                        let freed_now = freed_bytes;
+                        let _ = this.update_in(cx, |this, _win, cx| {
+                            this.recordings = fresh_recs;
+                            this.snap = fresh_snap;
+                            this.batch_offload_done = done_now;
+                            this.batch_offload_freed_bytes = freed_now;
+                            cx.notify();
+                        });
+                    }
+                    Err(e) => {
+                        failed_info = Some((item.filename, e));
+                        break;
+                    }
+                }
+            }
+
+            let eng_end = engine.clone();
+            let (final_recs, final_snap) = cx
+                .background_executor()
+                .spawn(async move {
+                    eng_end.refresh_recordings();
+                    (eng_end.recordings(), eng_end.snapshot())
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _win, cx| {
+                this.uploading = false;
+                this.batch_offloading = false;
+                this.uploading_path = None;
+                this.upload_started_at = None;
+                this.batch_offload_current_name.clear();
+                this.recordings = final_recs;
+                this.snap = final_snap;
+
+                let freed_str = storage::format_bytes(freed_bytes);
+                let lock_note = if uploaded_only_count > 0 {
+                    format!("，另有 {uploaded_only_count} 个已上传但本地文件被占用未删")
+                } else {
+                    String::new()
+                };
+
+                if let Some((fname, err)) = failed_info {
+                    this.notice = format!(
+                        "在「{fname}」上传失败：{err}（已上传并删除 {deleted_count}/{total_count} 个，释放 {freed_str}{lock_note}，失败与剩余文件已安全保留）"
+                    )
+                    .into();
+                } else if stopped_by_user {
+                    this.notice = format!(
+                        "已停止一键上传：已完成 {deleted_count}/{total_count} 个（释放 {freed_str}{lock_note}），其余本地文件保持不变"
+                    )
+                    .into();
+                } else {
+                    this.notice = format!(
+                        "一键上传并清理完成：共上传并删除 {deleted_count} 个本地视频，释放 {freed_str}{lock_note}"
+                    )
+                    .into();
                 }
                 cx.notify();
             });
@@ -7936,6 +8226,196 @@ impl ClipLiteApp {
                                 ))
                             },
                         )
+                        .child({
+                            let (elig_count, elig_bytes) = self.eligible_batch_offload_stats();
+                            let is_running = self.batch_offloading;
+                            let is_confirming = self.pending_batch_offload && !is_running;
+                            let stopping = self
+                                .batch_offload_cancel
+                                .load(std::sync::atomic::Ordering::Relaxed);
+
+                            let right_ctrl = if is_running {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("btn-batch-offload-stop")
+                                            .danger()
+                                            .small()
+                                            .icon(IconName::Square)
+                                            .label(if stopping {
+                                                "正在停止..."
+                                            } else {
+                                                "停止"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.batch_offload_cancel.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
+                                                this.notice =
+                                                    "将在当前文件上传完成后停止批量上传..."
+                                                        .into();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else if is_confirming {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("btn-batch-offload-cancel")
+                                            .ghost()
+                                            .small()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pending_batch_offload = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-batch-offload-confirm")
+                                            .danger()
+                                            .small()
+                                            .label(format!(
+                                                "确认上传并删除 ({elig_count} 个 · {})",
+                                                storage::format_bytes(elig_bytes)
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.start_batch_upload_and_delete(window, cx);
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                Button::new("btn-batch-offload")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::HardDrive)
+                                    .label(if elig_count > 0 {
+                                        format!(
+                                            "一键上传并删本地 ({elig_count})"
+                                        )
+                                    } else {
+                                        "一键上传并删本地".to_string()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.uploading || this.batch_offloading {
+                                            this.notice =
+                                                "当前有上传任务正在进行，请稍候".into();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let (cnt, bytes) = this.eligible_batch_offload_stats();
+                                        if cnt == 0 {
+                                            this.notice =
+                                                "本地没有可上传并删除的未收藏视频".into();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.pending_batch_offload = true;
+                                        this.notice = format!(
+                                            "将上传 {cnt} 个未收藏本地视频（{}），确认上传成功后逐个删除本地文件；再次点击「确认上传并删除」开始",
+                                            storage::format_bytes(bytes)
+                                        )
+                                        .into();
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            };
+
+                            let row = self.setting_row(
+                                IconName::HardDrive,
+                                "一键上传并删除本地文件",
+                                "立即将本地所有未收藏录像上传到当前云盘，每上传确认成功一个即删除本地文件释放空间（正在录制与 ★ 已收藏视频自动跳过）",
+                                right_ctrl,
+                                p,
+                            );
+
+                            if is_running {
+                                let sent = self
+                                    .upload_sent_bytes
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                let total = self.upload_total_bytes.max(1);
+                                let frac =
+                                    ((sent as f64) / (total as f64)).clamp(0.0, 1.0) as f32;
+                                let pct = (frac * 100.0).round() as u32;
+                                let elapsed = self
+                                    .upload_started_at
+                                    .map(|t| t.elapsed().as_secs_f64().max(0.2))
+                                    .unwrap_or(1.0);
+                                let speed_mbps = (sent as f64) / (1024.0 * 1024.0) / elapsed;
+                                let cur_idx = (self.batch_offload_done + 1)
+                                    .min(self.batch_offload_total.max(1));
+
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(row)
+                                    .child(
+                                        self.card(p)
+                                            .px_4()
+                                            .py_3()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(p.text_primary)
+                                                            .child(format!(
+                                                                "正在上传 ({}/{})：{}",
+                                                                cur_idx,
+                                                                self.batch_offload_total,
+                                                                self.batch_offload_current_name
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child(format!(
+                                                                "{pct}% · {} / {} · {:.1} MB/s · 已释放 {}",
+                                                                storage::format_bytes(sent),
+                                                                storage::format_bytes(total),
+                                                                speed_mbps,
+                                                                storage::format_bytes(
+                                                                    self.batch_offload_freed_bytes
+                                                                )
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(6.))
+                                                    .rounded_full()
+                                                    .bg(p.surface_subtle)
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(frac.max(0.02)))
+                                                            .rounded_full()
+                                                            .bg(p.accent),
+                                                    ),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                row.into_any_element()
+                            }
+                        })
                         .when(is_gdrive, |el| {
                             el.child(self.setting_row(
                                 IconName::CircleCheck,

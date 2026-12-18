@@ -33,6 +33,7 @@ const SYSTEM_EXCLUDES: &[&str] = &[
     "dwm.exe",
     "cliplite.exe",
     "vigil.exe",
+    "vigilrecorder.exe",
     "argus.exe",
     "antigravity.exe",
     "code.exe",

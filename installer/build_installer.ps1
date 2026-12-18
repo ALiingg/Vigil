@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.2.3",
+    [string]$Version = "0.2.4",
     [switch]$SkipBuild
 )
 
@@ -10,7 +10,7 @@ Set-Location $root
 if (-not $SkipBuild) {
     $env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH
     $env:GPUI_SHADERS_DIR = Join-Path $root "target\gpui-shaders"
-    Write-Host "[1/4] Building release Vigil.exe (with embedded icon & version info)..." -ForegroundColor Cyan
+    Write-Host "[1/4] Building release VigilRecorder.exe (with embedded icon & version info)..." -ForegroundColor Cyan
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 }
@@ -41,7 +41,7 @@ Write-Host "[4/4] Creating Portable ZIP archive..." -ForegroundColor Cyan
 $zipPath = Join-Path $root "dist\Vigil-$Version-Portable.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path @(
-    (Join-Path $root "target\release\Vigil.exe"),
+    (Join-Path $root "target\release\VigilRecorder.exe"),
     (Join-Path $root "installer\README.txt")
 ) -DestinationPath $zipPath -CompressionLevel Optimal
 

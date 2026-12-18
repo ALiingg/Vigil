@@ -234,6 +234,8 @@ fn run_tray_host(open_ui_on_start: bool) {
         return;
     };
 
+    autostart::sync_path_if_enabled();
+
     let engine = RecorderEngine::new();
     let (ipc_port, ipc_secret) = ipc::start_ipc_server(engine.clone()).expect("ipc");
 

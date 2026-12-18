@@ -61,6 +61,87 @@ fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+#[inline]
+fn clamp_sample_dur(raw_dur: i64, is_video: bool) -> i64 {
+    if raw_dur > 0 && raw_dur <= 1_000_000 {
+        raw_dur
+    } else if is_video {
+        166_667
+    } else {
+        213_333
+    }
+}
+
+/// Attach the existing `IMFMediaBuffer`(s) from `src` onto a brand-new `IMFSample` (zero-copy
+/// COM AddRef) with rebased timestamp/duration and NO inherited source attributes.
+/// Prevents `MFSampleExtension_DecodeTimestamp` from the source file leaking into `IMFSinkWriter`,
+/// which otherwise writes the source file's absolute end timestamp into audio `mdhd`/`tkhd` & `mvhd`.
+fn clone_clean_sample(
+    src: &IMFSample,
+    out_ts: i64,
+    out_dur: i64,
+    is_video: bool,
+) -> Result<IMFSample, String> {
+    let out = unsafe { MFCreateSample() }.map_err(|e| format!("创建输出样本失败: {e}"))?;
+    let count =
+        unsafe { src.GetBufferCount() }.map_err(|e| format!("读取样本缓冲数失败: {e}"))?;
+    for i in 0..count {
+        let buf = unsafe { src.GetBufferByIndex(i) }
+            .map_err(|e| format!("读取样本缓冲失败: {e}"))?;
+        unsafe { out.AddBuffer(&buf) }.map_err(|e| format!("附加输出缓冲失败: {e}"))?;
+    }
+    unsafe {
+        let _ = out.SetSampleTime(out_ts);
+        let _ = out.SetSampleDuration(out_dur);
+        if is_video && src.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 {
+            let _ = out.SetUINT32(&MFSampleExtension_CleanPoint, 1);
+        }
+    }
+    Ok(out)
+}
+
+/// Build a clean PCM audio `IMFSample` with optional in-place volume gain / mute and zero leaked
+/// source attributes (e.g. `MFSampleExtension_DecodeTimestamp`).
+fn clone_clean_pcm_audio_sample(
+    src: &IMFSample,
+    out_ts: i64,
+    out_dur: i64,
+    gain: f32,
+) -> Result<IMFSample, String> {
+    if (gain - 1.0).abs() <= 0.01 {
+        return clone_clean_sample(src, out_ts, out_dur, false);
+    }
+    let buf = unsafe { src.ConvertToContiguousBuffer() }
+        .map_err(|e| format!("获取音频样本缓冲失败: {e}"))?;
+    let mut ptr = std::ptr::null_mut();
+    let mut cur_len = 0u32;
+    if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_ok() {
+        if !ptr.is_null() && cur_len >= 2 {
+            let samples = unsafe {
+                std::slice::from_raw_parts_mut(ptr as *mut i16, (cur_len as usize) / 2)
+            };
+            if gain <= 0.001 {
+                samples.fill(0);
+            } else {
+                for s in samples.iter_mut() {
+                    *s = (*s as f32 * gain)
+                        .round()
+                        .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                }
+            }
+        }
+        let _ = unsafe { buf.Unlock() };
+    }
+    let out = unsafe { MFCreateSample() }.map_err(|e| format!("创建音频输出样本失败: {e}"))?;
+    unsafe {
+        out.AddBuffer(&buf)
+            .map_err(|e| format!("附加音频输出缓冲失败: {e}"))?;
+        let _ = out.SetSampleTime(out_ts);
+        let _ = out.SetSampleDuration(out_dur);
+    }
+    Ok(out)
+}
+
 const CF_HDROP: u32 = 15;
 
 /// Read the duration (in seconds) of an MP4 file using Windows Media Foundation.
@@ -186,6 +267,7 @@ fn trim_inner(input_path: &str, output_path: &str, start_sec: f64, end_sec: f64)
     // P/B frames, and align audio to that exact video keyframe origin.
     let mut base_ts: Option<i64> = None;
     let mut stream_done = vec![false; stream_map.len()];
+    let mut last_out_ts = vec![-1i64; stream_map.len()];
     let mut written_samples = 0u64;
 
     loop {
@@ -259,11 +341,17 @@ fn trim_inner(input_path: &str, output_path: &str, start_sec: f64, end_sec: f64)
             }
         };
 
-        let adj_ts = (timestamp - origin).max(0);
+        let mut adj_ts = (timestamp - origin).max(0);
+        if adj_ts <= last_out_ts[map_pos] {
+            adj_ts = last_out_ts[map_pos] + 1;
+        }
+        last_out_ts[map_pos] = adj_ts;
+        let raw_dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+        let dur_hns = clamp_sample_dur(raw_dur, is_video);
+        let clean = clone_clean_sample(&sample, adj_ts, dur_hns, is_video)?;
         unsafe {
-            let _ = sample.SetSampleTime(adj_ts);
             writer
-                .WriteSample(writer_stream, &sample)
+                .WriteSample(writer_stream, &clean)
                 .map_err(|e| format!("写入裁剪样本失败: {e}"))?;
         }
         written_samples += 1;
@@ -1419,6 +1507,8 @@ fn trim_compressed_inner(
     unsafe { writer.BeginWriting() }.map_err(|e| format!("BeginWriting 失败: {e}"))?;
 
     let mut base_ts: Option<i64> = None;
+    let mut last_v_ts: i64 = -1;
+    let mut last_a_ts: i64 = -1;
     let mut video_done = false;
     let mut audio_done = out_a_idx.is_none();
     let mut wrote_any_video = false;
@@ -1468,10 +1558,14 @@ fn trim_compressed_inner(
                 continue;
             }
             let base = *base_ts.get_or_insert(ts);
-            let shifted = (ts - base).max(0);
-            let sample_dur = unsafe { sample.GetSampleDuration() }
-                .unwrap_or((10_000_000 / eff_fps.max(1)) as i64)
-                .max(1);
+            let mut shifted = (ts - base).max(0);
+            if shifted <= last_v_ts {
+                shifted = last_v_ts + 1;
+            }
+            last_v_ts = shifted;
+            let raw_dur = unsafe { sample.GetSampleDuration() }
+                .unwrap_or((10_000_000 / eff_fps.max(1)) as i64);
+            let sample_dur = clamp_sample_dur(raw_dur, true);
             let packed = repack_rgb32_sample(
                 &sample,
                 dec_w,
@@ -1500,38 +1594,17 @@ fn trim_compressed_inner(
             let Some(base) = base_ts else {
                 continue;
             };
-            // Apply optional volume gain / mute directly in-place on PCM buffer
-            if (gain - 1.0).abs() > 0.01 {
-                if let Ok(buf) = unsafe { sample.ConvertToContiguousBuffer() } {
-                    let mut ptr = std::ptr::null_mut();
-                    let mut cur_len = 0u32;
-                    if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_ok() {
-                        if !ptr.is_null() && cur_len >= 2 {
-                            let samples = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    ptr as *mut i16,
-                                    (cur_len as usize) / 2,
-                                )
-                            };
-                            if gain <= 0.001 {
-                                samples.fill(0);
-                            } else {
-                                for s in samples.iter_mut() {
-                                    *s = (*s as f32 * gain)
-                                        .round()
-                                        .clamp(i16::MIN as f32, i16::MAX as f32)
-                                        as i16;
-                                }
-                            }
-                        }
-                        let _ = unsafe { buf.Unlock() };
-                    }
-                }
+            let mut shifted = (ts - base).max(0);
+            if shifted <= last_a_ts {
+                shifted = last_a_ts + 1;
             }
-            let shifted = (ts - base).max(0);
-            unsafe {
-                let _ = sample.SetSampleTime(shifted);
-                let _ = writer.WriteSample(out_a, &sample);
+            last_a_ts = shifted;
+            let raw_dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+            let dur_hns = clamp_sample_dur(raw_dur, false);
+            if let Ok(clean_audio) = clone_clean_pcm_audio_sample(&sample, shifted, dur_hns, gain) {
+                unsafe {
+                    let _ = writer.WriteSample(out_a, &clean_audio);
+                }
             }
         }
     }
@@ -1771,11 +1844,10 @@ fn stitch_lossless_inner(
                 t
             };
 
+            let clean = clone_clean_sample(&sample, out_ts, dur_hns, is_video)?;
             unsafe {
-                let _ = sample.SetSampleTime(out_ts);
-                let _ = sample.SetSampleDuration(dur_hns);
                 writer
-                    .WriteSample(out_idx, &sample)
+                    .WriteSample(out_idx, &clean)
                     .map_err(|e| format!("写入拼接帧失败: {e}"))?;
             }
             if is_video {
@@ -2006,6 +2078,7 @@ fn stitch_compressed_inner(
     for &(start_sec, end_sec) in segments {
         let start_hns = (start_sec.max(0.0) * 10_000_000.0) as i64;
         let end_hns = (end_sec * 10_000_000.0) as i64;
+        let _ = unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) };
         let pos_prop = PROPVARIANT::from(start_hns);
         let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pos_prop) };
 
@@ -2058,7 +2131,7 @@ fn stitch_compressed_inner(
                 }
                 let base = *seg_base_ts.get_or_insert(ts);
                 let rel_ts = (ts - base).max(0);
-                let dur_hns = unsafe { sample.GetSampleDuration() }.unwrap_or(166_667).max(1);
+                let dur_hns = clamp_sample_dur(unsafe { sample.GetSampleDuration() }.unwrap_or(0), true);
                 let mut out_ts = timeline_offset_hns + rel_ts;
                 if out_ts <= last_v_ts {
                     out_ts = last_v_ts + 1;
@@ -2095,35 +2168,9 @@ fn stitch_compressed_inner(
                 let Some(base) = seg_base_ts else {
                     continue;
                 };
-                if (gain - 1.0).abs() > 0.01 {
-                    if let Ok(buf) = unsafe { sample.ConvertToContiguousBuffer() } {
-                        let mut ptr = std::ptr::null_mut();
-                        let mut cur_len = 0u32;
-                        if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_ok() {
-                            if !ptr.is_null() && cur_len >= 2 {
-                                let samples = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        ptr as *mut i16,
-                                        (cur_len as usize) / 2,
-                                    )
-                                };
-                                if gain <= 0.001 {
-                                    samples.fill(0);
-                                } else {
-                                    for s in samples.iter_mut() {
-                                        *s = (*s as f32 * gain)
-                                            .round()
-                                            .clamp(i16::MIN as f32, i16::MAX as f32)
-                                            as i16;
-                                    }
-                                }
-                            }
-                            let _ = unsafe { buf.Unlock() };
-                        }
-                    }
-                }
                 let rel_ts = (ts - base).max(0);
-                let dur_hns = unsafe { sample.GetSampleDuration() }.unwrap_or(200_000).max(1);
+                let raw_dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+                let dur_hns = clamp_sample_dur(raw_dur, false);
                 let mut out_ts = timeline_offset_hns + rel_ts;
                 if out_ts <= last_a_ts {
                     out_ts = last_a_ts + 1;
@@ -2132,9 +2179,10 @@ fn stitch_compressed_inner(
                 if rel_ts + dur_hns > seg_max_rel_end {
                     seg_max_rel_end = rel_ts + dur_hns;
                 }
-                unsafe {
-                    let _ = sample.SetSampleTime(out_ts);
-                    let _ = writer.WriteSample(out_a, &sample);
+                if let Ok(clean_audio) = clone_clean_pcm_audio_sample(&sample, out_ts, dur_hns, gain) {
+                    unsafe {
+                        let _ = writer.WriteSample(out_a, &clean_audio);
+                    }
                 }
             }
         }
@@ -2539,4 +2587,60 @@ fn extract_audio_waveform_inner(input_path: &str) -> Vec<f32> {
         out[i] = norm.powf(1.25);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_export_durations_when_env_set() {
+        let Ok(src) = std::env::var("VIGIL_TEST_MP4") else {
+            return;
+        };
+        let out_dir = std::env::var("VIGIL_TEST_OUT_DIR").expect("VIGIL_TEST_OUT_DIR");
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let p_lossless = {
+            let out_p = PathBuf::from(&out_dir).join("test_lossless.mp4");
+            let _ = std::fs::remove_file(&out_p);
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.expect("MFStartup");
+            let r = trim_inner(&src, &out_p.to_string_lossy(), 517.0, 530.1);
+            let _ = unsafe { MFShutdown() };
+            unsafe { CoUninitialize() };
+            r.expect("trim_inner");
+            out_p
+        };
+
+        let p_comp = trim_mp4_compressed(&src, Some(&out_dir), 517.0, 530.1, 10.0, 1.0)
+            .expect("trim_mp4_compressed");
+        let p_stitch_lossless = stitch_mp4_segments(
+            &src,
+            Some(&out_dir),
+            &[(517.0, 521.0), (526.0, 530.1)],
+            None,
+            1.0,
+        )
+        .expect("stitch_lossless");
+        let p_stitch_comp = stitch_mp4_segments(
+            &src,
+            Some(&out_dir),
+            &[(517.0, 521.0), (526.0, 530.1)],
+            Some(10.0),
+            1.0,
+        )
+        .expect("stitch_comp");
+
+        for p in [
+            p_lossless.to_string_lossy().to_string(),
+            p_comp,
+            p_stitch_lossless,
+            p_stitch_comp,
+        ] {
+            let dur = get_mp4_duration_sec(&p).expect("duration");
+            println!("OUT: {p} -> mf_dur={dur:.3}s");
+            assert!(dur > 5.0 && dur < 30.0, "unexpected duration {dur:.3}s for {p}");
+        }
+    }
 }

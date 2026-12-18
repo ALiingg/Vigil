@@ -1,7 +1,8 @@
 #define MyAppName "Vigil"
-#define MyAppVersion "0.2.3"
+#define MyAppVersion "0.2.4"
 #define MyAppPublisher "Vigil"
-#define MyAppExeName "Vigil.exe"
+#define MyAppExeName "VigilRecorder.exe"
+#define LegacyExeName "Vigil.exe"
 
 [Setup]
 AppId={{8E7C3A14-4F92-4B8E-9D21-6C5A7F1E2026}
@@ -38,6 +39,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式 (Create a desktop shortcut)"; GroupDescription: "附加选项:"
 Name: "autostart"; Description: "开机自动静默启动到托盘 (Start Vigil on Windows login)"; GroupDescription: "附加选项:"; Flags: unchecked
 
+[InstallDelete]
+Type: files; Name: "{app}\{#LegacyExeName}"
+
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -53,20 +57,24 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName} (Launch Vigil)"; Flags: nowait postinstall skipifsilent
 
 [Code]
-function InitializeSetup(): Boolean;
+procedure StopRunningVigil();
 var
   ResultCode: Integer;
 begin
-  // Gracefully stop any running Vigil instance before overwriting Vigil.exe
-  Exec('taskkill.exe', '/F /IM Vigil.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM {#LegacyExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  // Stop any running Vigil instance (current or legacy Vigil.exe) before replacing files
+  StopRunningVigil();
   Sleep(450);
   Result := True;
 end;
 
 function InitializeUninstall(): Boolean;
-var
-  ResultCode: Integer;
 begin
-  Exec('taskkill.exe', '/F /IM Vigil.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  StopRunningVigil();
   Result := True;
 end;
