@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -449,6 +449,7 @@ pub struct SmartMatchDetector {
     r6_dir_checked: bool,
     r6_in_match: bool,
     r6_idle_since: Option<Instant>,
+    r6_last_flush_mtime: Option<SystemTime>,
 
     cursor_in_match: bool,
     cursor_hidden_since: Option<Instant>,
@@ -465,6 +466,7 @@ impl SmartMatchDetector {
             r6_dir_checked: false,
             r6_in_match: false,
             r6_idle_since: None,
+            r6_last_flush_mtime: None,
             cursor_in_match: false,
             cursor_hidden_since: None,
             cursor_visible_since: None,
@@ -478,6 +480,7 @@ impl SmartMatchDetector {
         self.tarkov_in_raid = false;
         self.r6_in_match = false;
         self.r6_idle_since = None;
+        self.r6_last_flush_mtime = None;
     }
 
     pub fn evaluate(
@@ -583,6 +586,9 @@ impl SmartMatchDetector {
 
     /// Rainbow Six Siege precision match detector using `DissectTmp\P{pid}_*.tmprec`
     /// and `MatchReplay\Match-...-{pid}` directory metadata (never opens game process or files).
+    ///
+    /// Uses a single unified grace clock (never stacking a 45s flush hold on top of `lobby_grace_sec`)
+    /// and tracks `r6_last_flush_mtime` so a stale end-of-match flush cannot endlessly reset the timer.
     fn eval_r6_dissect(
         &mut self,
         game_pid: u32,
@@ -617,30 +623,16 @@ impl SmartMatchDetector {
             }
         }
 
-        if active_tmprec {
-            self.r6_in_match = true;
-            self.r6_idle_since = None;
-            return Some(MatchEval {
-                in_match: true,
-                status_label: "对局中 (彩六回放精准识别 · 切屏不断录)".to_string(),
-            });
-        }
-
-        // Between rounds (operator select / ban phase), DissectTmp is briefly cleared right after
-        // MatchReplay\Match-...-{pid}\*-R0x.rec is flushed. Keep recording seamlessly across rounds.
         let pid_suffix = format!("-{game_pid}");
-        let mut recent_round_flush = false;
+        let mut latest_flush_mtime: Option<SystemTime> = None;
         if let Ok(entries) = fs::read_dir(&match_replay) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.ends_with(&pid_suffix) {
                     if let Ok(meta) = entry.metadata() {
                         if let Ok(modified) = meta.modified() {
-                            if modified.elapsed().unwrap_or(Duration::from_secs(999))
-                                < Duration::from_secs(45)
-                            {
-                                recent_round_flush = true;
-                                break;
+                            if latest_flush_mtime.map_or(true, |prev| modified > prev) {
+                                latest_flush_mtime = Some(modified);
                             }
                         }
                     }
@@ -648,37 +640,83 @@ impl SmartMatchDetector {
             }
         }
 
-        if recent_round_flush {
+        Some(self.eval_r6_state(active_tmprec, latest_flush_mtime, lobby_grace_sec))
+    }
+
+    fn eval_r6_state(
+        &mut self,
+        active_tmprec: bool,
+        latest_flush_mtime: Option<SystemTime>,
+        lobby_grace_sec: u32,
+    ) -> MatchEval {
+        if active_tmprec {
             self.r6_in_match = true;
             self.r6_idle_since = None;
-            return Some(MatchEval {
+            if let Some(m) = latest_flush_mtime {
+                if self.r6_last_flush_mtime.map_or(true, |prev| m > prev) {
+                    self.r6_last_flush_mtime = Some(m);
+                }
+            }
+            return MatchEval {
                 in_match: true,
-                status_label: "回合切换 / 选干员中 (彩六回放精准识别)".to_string(),
-            });
+                status_label: "对局中 (彩六回放精准识别 · 切屏不断录)".to_string(),
+            };
+        }
+
+        // Unified grace period: floor at 35s to cover Ranked operator pick / side-swap cleanly,
+        // while honoring the user's configured lobby_grace_sec without stacking +45s on top.
+        let grace = lobby_grace_sec.max(35) as u64;
+        let now = Instant::now();
+
+        let flush_info = latest_flush_mtime.and_then(|m| {
+            let age = m.elapsed().unwrap_or(Duration::from_secs(999));
+            Some((m, age))
+        });
+
+        if !self.r6_in_match {
+            // If Vigil started mid-match right during operator pick after a round flush, join the match
+            // anchored at the actual flush time so total grace still equals `grace`.
+            if let Some((m, age)) = flush_info {
+                let is_unseen = self.r6_last_flush_mtime.map_or(true, |prev| m > prev);
+                if is_unseen && age < Duration::from_secs(grace) {
+                    self.r6_in_match = true;
+                    self.r6_last_flush_mtime = Some(m);
+                    self.r6_idle_since = Some(now.checked_sub(age).unwrap_or(now));
+                }
+            }
+        } else if let Some((m, age)) = flush_info {
+            // Only refresh the idle clock when a genuinely NEW round flushed to MatchReplay.
+            let is_newer_round = self.r6_last_flush_mtime.map_or(true, |prev| m > prev);
+            if is_newer_round && age < Duration::from_secs(grace) {
+                self.r6_last_flush_mtime = Some(m);
+                self.r6_idle_since = Some(now.checked_sub(age).unwrap_or(now));
+            }
         }
 
         if self.r6_in_match {
-            let grace = lobby_grace_sec.max(45) as u64;
-            let since = *self.r6_idle_since.get_or_insert_with(Instant::now);
+            let since = *self.r6_idle_since.get_or_insert(now);
             let elapsed = since.elapsed().as_secs();
             if elapsed < grace {
-                return Some(MatchEval {
+                let remain = grace - elapsed;
+                let status_label = if elapsed < 25 {
+                    format!("回合切换 / 选干员中 ({remain}s/{grace}s · 切屏不断录)")
+                } else {
+                    format!("对局结算宽限 ({remain}s/{grace}s · 切屏不断录)")
+                };
+                return MatchEval {
                     in_match: true,
-                    status_label: format!(
-                        "回合间 / 结算宽限 ({}s/{}s · 切屏不断录)",
-                        grace - elapsed,
-                        grace
-                    ),
-                });
+                    status_label,
+                };
             }
             self.r6_in_match = false;
             self.r6_idle_since = None;
+            // Intentionally retain r6_last_flush_mtime so the same expired flush cannot re-enter in_match.
         }
 
-        Some(MatchEval {
+        MatchEval {
             in_match: false,
             status_label: "大厅 / 匹配待机 (彩六回放精准识别)".to_string(),
-        })
+        }
     }
 
     fn eval_cursor_lock(
@@ -959,5 +997,63 @@ fn eval_valorant_log() -> Option<MatchEval> {
             in_match: true,
             status_label: format!("对局中 (VALORANT · {map_token})"),
         })
+    }
+}
+
+#[cfg(test)]
+mod r6_detector_tests {
+    use super::*;
+
+    #[test]
+    fn r6_does_not_stack_flush_hold_with_lobby_grace() {
+        let mut det = SmartMatchDetector::new();
+        let flush_time = SystemTime::now() - Duration::from_secs(50);
+
+        // Active round ends and final round flushed 50s ago with lobby_grace_sec = 45
+        let ev1 = det.eval_r6_state(true, None, 45);
+        assert!(ev1.in_match);
+
+        // Next tick: tmprec gone, only a 50s-old flush exists (> 45s grace) -> starts single 45s timer
+        // from when tmprec disappeared, NOT 45s + 45s.
+        let ev2 = det.eval_r6_state(false, Some(flush_time), 45);
+        assert!(ev2.in_match);
+        // Simulate 46s having elapsed since idle started
+        det.r6_idle_since = Some(Instant::now() - Duration::from_secs(46));
+        let ev3 = det.eval_r6_state(false, Some(flush_time), 45);
+        assert!(!ev3.in_match, "should stop once single grace window elapses");
+    }
+
+    #[test]
+    fn r6_expired_flush_does_not_retrigger_match() {
+        let mut det = SmartMatchDetector::new();
+        let flush_time = SystemTime::now() - Duration::from_secs(10);
+
+        // Start in lobby, see a fresh 10s-old flush -> enters match anchored 10s ago
+        let ev1 = det.eval_r6_state(false, Some(flush_time), 40);
+        assert!(ev1.in_match);
+
+        // Fast-forward past 40s grace while the same flush is still <40s old in wall clock
+        det.r6_idle_since = Some(Instant::now() - Duration::from_secs(41));
+        let ev2 = det.eval_r6_state(false, Some(flush_time), 40);
+        assert!(!ev2.in_match);
+
+        // Subsequent poll with the exact same flush timestamp must stay in lobby
+        let ev3 = det.eval_r6_state(false, Some(flush_time), 40);
+        assert!(!ev3.in_match);
+    }
+
+    #[test]
+    fn r6_newer_round_flush_refreshes_timer() {
+        let mut det = SmartMatchDetector::new();
+        let r1 = SystemTime::now() - Duration::from_secs(20);
+        let r2 = SystemTime::now() - Duration::from_secs(2);
+
+        assert!(det.eval_r6_state(false, Some(r1), 40).in_match);
+        det.r6_idle_since = Some(Instant::now() - Duration::from_secs(35));
+
+        // A genuinely newer round flush arrives -> refreshes timer instead of stopping
+        let ev = det.eval_r6_state(false, Some(r2), 40);
+        assert!(ev.in_match);
+        assert!(det.r6_idle_since.unwrap().elapsed().as_secs() < 10);
     }
 }

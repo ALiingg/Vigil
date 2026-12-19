@@ -45,6 +45,8 @@ struct EngineInner {
     config: AppConfig,
     session: Option<RecordingSession>,
     manual_mode: bool,
+    auto_suppressed_until_lobby: bool,
+    detector_reset_pending: bool,
     active_game: String,
     match_state: String,
     last_game_seen: Option<Instant>,
@@ -78,6 +80,8 @@ impl RecorderEngine {
             config,
             session: None,
             manual_mode: false,
+            auto_suppressed_until_lobby: false,
+            detector_reset_pending: false,
             active_game: String::new(),
             match_state: "等待游戏启动".to_string(),
             last_game_seen: None,
@@ -143,6 +147,11 @@ impl RecorderEngine {
                             st.cached_storage = info;
                         }
 
+                        if st.detector_reset_pending {
+                            st.detector_reset_pending = false;
+                            detector.reset();
+                        }
+
                         if let Some(ref p) = procs {
                             if st.config.auto_record && !st.manual_mode {
                                 let matched = watcher::find_matching_game(
@@ -178,6 +187,12 @@ impl RecorderEngine {
                                                 // Writer aborted due to GPU driver TDR/reset: finalize & release immediately.
                                                 should_stop = true;
                                             }
+                                        } else if st.auto_suppressed_until_lobby {
+                                            st.match_state = if st.config.smart_match_only {
+                                                "已手动停止本局（回大厅后自动恢复监控）".to_string()
+                                            } else {
+                                                "已手动停止（退出游戏或手动开始后恢复）".to_string()
+                                            };
                                         } else {
                                             let target_win = match st.config.capture_mode {
                                                 CaptureMode::GameWindow => Some((game.hwnd, game.pid)),
@@ -185,12 +200,16 @@ impl RecorderEngine {
                                             };
                                             start_req = Some((game.exe_name, target_win));
                                         }
-                                    } else if st.session.is_some() {
-                                        should_stop = true;
+                                    } else {
+                                        st.auto_suppressed_until_lobby = false;
+                                        if st.session.is_some() {
+                                            should_stop = true;
+                                        }
                                     }
                                 } else {
                                     game_active_prev = false;
                                     detector.reset();
+                                    st.auto_suppressed_until_lobby = false;
                                     st.match_state = "等待游戏启动".to_string();
                                     if st.session.is_some() {
                                         let grace =
@@ -221,7 +240,7 @@ impl RecorderEngine {
                             }
                         }
                     } else if should_stop {
-                        eng.stop_recording();
+                        eng.stop_recording_internal(false);
                     }
 
                     // Drain real-time CS2 GSI kill/death highlight events while recording CS2
@@ -348,6 +367,7 @@ impl RecorderEngine {
                 if let Ok(mut st) = self.inner.lock() {
                     st.session = Some(session);
                     st.manual_mode = manual;
+                    st.auto_suppressed_until_lobby = false;
                     st.active_game = game_label;
                     st.last_game_seen = Some(Instant::now());
                     st.bookmark_count = 0;
@@ -371,10 +391,19 @@ impl RecorderEngine {
     }
 
     pub fn stop_recording(&self) {
+        self.stop_recording_internal(true);
+    }
+
+    fn stop_recording_internal(&self, user_initiated: bool) {
         let (session, dir, max_gb, r6_dir) = {
             let Ok(mut st) = self.inner.lock() else {
                 return;
             };
+            if user_initiated && st.session.is_some() && st.config.auto_record {
+                // Prevent the 1s auto-record watcher from immediately restarting this same match.
+                st.auto_suppressed_until_lobby = true;
+                st.detector_reset_pending = true;
+            }
             st.manual_mode = false;
             st.active_game.clear();
             st.last_game_seen = None;
@@ -594,6 +623,7 @@ impl RecorderEngine {
         );
         let trigger_threshold = new_cfg.auto_cloud_upload == AutoCloudUploadMode::WhenOverThreshold;
         if let Ok(mut st) = self.inner.lock() {
+            st.auto_suppressed_until_lobby = false;
             st.config = new_cfg;
             st.cached_recordings = recs;
             st.cached_storage = info;
@@ -818,6 +848,7 @@ impl RecorderEngine {
             if !st.config.auto_record {
                 return None;
             }
+            st.auto_suppressed_until_lobby = false;
             let matched = watcher::find_matching_game(
                 &procs,
                 &st.config.game_watchlist,

@@ -1,5 +1,5 @@
 #define MyAppName "Vigil"
-#define MyAppVersion "0.2.6"
+#define MyAppVersion "0.2.7"
 #define MyAppPublisher "Vigil"
 #define MyAppExeName "VigilRecorder.exe"
 #define LegacyExeName "Vigil.exe"
@@ -59,8 +59,24 @@ Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName} (Laun
 [Code]
 procedure StopRunningVigil();
 var
-  ResultCode: Integer;
+  ResultCode, WaitStep: Integer;
+  StopFlag: String;
 begin
+  StopFlag := ExpandConstant('{userappdata}\Vigil\.graceful_stop');
+  if DirExists(ExpandConstant('{userappdata}\Vigil')) then
+  begin
+    SaveStringToFile(StopFlag, 'setup', False);
+    for WaitStep := 0 to 13 do
+    begin
+      Sleep(250);
+      if not FileExists(StopFlag) then
+      begin
+        Sleep(1200);
+        Break;
+      end;
+    end;
+    DeleteFile(StopFlag);
+  end;
   Exec('taskkill.exe', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM {#LegacyExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;

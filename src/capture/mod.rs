@@ -2,7 +2,7 @@ pub mod audio;
 pub mod encoder;
 pub mod wgc;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -492,6 +492,173 @@ fn run_video_loop(
     }
 }
 
+const AUDIO_CHUNK_FRAMES: usize = (AUDIO_SAMPLE_RATE / 50) as usize; // 20ms = 960 frames
+const AUDIO_JITTER_BUFFER_FRAMES: usize = AUDIO_CHUNK_FRAMES * 2; // 40ms jitter cushion
+const AUDIO_HIGH_WATER_FRAMES: usize = AUDIO_CHUNK_FRAMES * 4; // 80ms: begin gentle 1-frame drift trim
+const AUDIO_MAX_FIFO_FRAMES: usize = AUDIO_CHUNK_FRAMES * 10; // 200ms: hard cap after sleep/hiccup
+const AUDIO_FADE_FRAMES: usize = 64; // ~1.33ms click-free fade at underrun/resume edges
+
+/// Independent per-source interleaved stereo FIFO with gentle clock-drift trimming
+/// and click-free fade-out/fade-in on genuine silence/underrun edges.
+struct AudioStreamFifo {
+    samples: VecDeque<i16>, // interleaved stereo: len = frames * AUDIO_CHANNELS
+    was_active: bool,
+    needs_fade_in: bool,
+}
+
+impl AudioStreamFifo {
+    fn new() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(AUDIO_MAX_FIFO_FRAMES * (AUDIO_CHANNELS as usize)),
+            was_active: false,
+            needs_fade_in: false,
+        }
+    }
+
+    fn push_interleaved(&mut self, pcm: &[i16]) {
+        if pcm.is_empty() {
+            return;
+        }
+        let ch = AUDIO_CHANNELS as usize;
+        let usable = (pcm.len() / ch) * ch;
+        self.samples.extend(&pcm[..usable]);
+
+        // Hard safety cap (e.g. after system sleep/wake or extreme stall)
+        let max_samples = AUDIO_MAX_FIFO_FRAMES * ch;
+        if self.samples.len() > max_samples {
+            let target_samples = AUDIO_JITTER_BUFFER_FRAMES * ch;
+            let drop_count = ((self.samples.len() - target_samples) / ch) * ch;
+            self.samples.drain(..drop_count);
+            self.needs_fade_in = true;
+        }
+    }
+
+    fn available_frames(&self) -> usize {
+        self.samples.len() / (AUDIO_CHANNELS as usize)
+    }
+
+    /// Pop up to `target_frames` stereo frames into `out` (which is resized to `target_frames * 2`
+    /// and zero-filled for any trailing silence). Applies smooth clock-drift trim above high-water
+    /// and short ~1.3ms edge fades whenever transitioning to/from underrun silence.
+    fn pop_frames_into(&mut self, target_frames: usize, out: &mut Vec<i16>) {
+        let ch = AUDIO_CHANNELS as usize;
+        let target_samples = target_frames * ch;
+        out.clear();
+        out.resize(target_samples, 0);
+
+        let avail_frames = self.available_frames();
+        if avail_frames == 0 {
+            if self.was_active {
+                self.was_active = false;
+                self.needs_fade_in = true;
+            }
+            return;
+        }
+
+        // Gentle 1-frame (~0.1%) drift compensation if this hardware clock runs faster than master clock.
+        if avail_frames > AUDIO_HIGH_WATER_FRAMES {
+            for _ in 0..ch {
+                let _ = self.samples.pop_front();
+            }
+        }
+
+        let take_frames = self.available_frames().min(target_frames);
+        let take_samples = take_frames * ch;
+        for dst in out.iter_mut().take(take_samples) {
+            *dst = self.samples.pop_front().unwrap_or(0);
+        }
+
+        if self.needs_fade_in && take_frames > 0 {
+            let fade = take_frames.min(AUDIO_FADE_FRAMES);
+            for f in 0..fade {
+                let gain = (f as f32) / (fade as f32);
+                for c in 0..ch {
+                    let idx = f * ch + c;
+                    out[idx] = ((out[idx] as f32) * gain).round() as i16;
+                }
+            }
+            self.needs_fade_in = false;
+        }
+
+        if take_frames < target_frames {
+            // Smoothly ramp to zero at the tail of an underrun/silence edge to avoid digital pops.
+            let fade = take_frames.min(AUDIO_FADE_FRAMES);
+            let start = take_frames - fade;
+            for f in 0..fade {
+                let gain = ((fade - f) as f32) / (fade as f32);
+                for c in 0..ch {
+                    let idx = (start + f) * ch + c;
+                    out[idx] = ((out[idx] as f32) * gain).round() as i16;
+                }
+            }
+            self.was_active = false;
+            self.needs_fade_in = true;
+        } else {
+            self.was_active = true;
+        }
+    }
+}
+
+/// Gentle soft-knee limiter above ~92% full scale so loud game + loud mic never hard-clip.
+#[inline]
+fn mix_and_limit_sample(sum: f32) -> i16 {
+    const KNEE: f32 = 30_000.0;
+    const LIMIT: f32 = 32_767.0;
+    const HEADROOM: f32 = LIMIT - KNEE;
+    let abs = sum.abs();
+    let shaped = if abs <= KNEE {
+        sum
+    } else {
+        let excess = abs - KNEE;
+        let compressed = KNEE + HEADROOM * (excess / (excess + HEADROOM));
+        compressed.copysign(sum)
+    };
+    shaped.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
+/// Mix a fixed-size chunk from independent system/app and microphone FIFOs into interleaved s16le bytes.
+fn mix_fixed_chunk_bytes(
+    sys_fifo: &mut AudioStreamFifo,
+    app_fifos: &mut HashMap<u32, AudioStreamFifo>,
+    per_app: bool,
+    sys_vol: f32,
+    mic_fifo: &mut AudioStreamFifo,
+    mic_vol: f32,
+    chunk_frames: usize,
+    sys_scratch: &mut Vec<i16>,
+    mic_scratch: &mut Vec<i16>,
+    app_mix_scratch: &mut Vec<f32>,
+) -> Vec<u8> {
+    let total_samples = chunk_frames * (AUDIO_CHANNELS as usize);
+    mic_fifo.pop_frames_into(chunk_frames, mic_scratch);
+
+    if per_app {
+        app_mix_scratch.clear();
+        app_mix_scratch.resize(total_samples, 0.0);
+        for fifo in app_fifos.values_mut() {
+            fifo.pop_frames_into(chunk_frames, sys_scratch);
+            for (acc, &v) in app_mix_scratch.iter_mut().zip(sys_scratch.iter()) {
+                *acc += v as f32;
+            }
+        }
+    } else {
+        sys_fifo.pop_frames_into(chunk_frames, sys_scratch);
+    }
+
+    let mut bytes = Vec::with_capacity(total_samples * 2);
+    for i in 0..total_samples {
+        let s_raw = if per_app {
+            app_mix_scratch[i]
+        } else {
+            sys_scratch[i] as f32
+        };
+        let m_raw = mic_scratch[i] as f32;
+        let mixed = mix_and_limit_sample(s_raw * sys_vol + m_raw * mic_vol);
+        bytes.extend_from_slice(&mixed.to_le_bytes());
+    }
+    bytes
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_audio_loop(
     cap_sys: bool,
@@ -522,10 +689,12 @@ fn run_audio_loop(
 
     // Per-app process loopback streams keyed by root PID (e.g. active game + Discord.exe)
     let mut app_caps: HashMap<u32, WasapiCapture> = HashMap::new();
+    let mut app_fifos: HashMap<u32, AudioStreamFifo> = HashMap::new();
     if per_app {
         for pid in find_root_pids_for_exes(&audio_app_exes) {
             if let Ok(c) = WasapiCapture::open_process_loopback(pid) {
                 app_caps.insert(pid, c);
+                app_fifos.insert(pid, AudioStreamFifo::new());
             }
         }
     }
@@ -542,20 +711,21 @@ fn run_audio_loop(
         None
     };
 
-    let mut sys_buf: Vec<i16> = Vec::with_capacity(4096);
-    let mut app_mix: Vec<i32> = Vec::with_capacity(4096);
-    let mut tmp_app_buf: Vec<i16> = Vec::with_capacity(4096);
-    let mut mic_buf: Vec<i16> = Vec::with_capacity(4096);
-    // Sample-accurate presentation clock (in audio frames at 48kHz) so consecutive AAC packets
-    // are gapless and drift-free; re-synced only if wall-clock diverges >250ms (e.g. device switch).
+    let mut sys_fifo = AudioStreamFifo::new();
+    let mut mic_fifo = AudioStreamFifo::new();
+    let mut drain_buf: Vec<i16> = Vec::with_capacity(4096);
+    let mut sys_scratch: Vec<i16> = Vec::with_capacity(AUDIO_CHUNK_FRAMES * 2);
+    let mut mic_scratch: Vec<i16> = Vec::with_capacity(AUDIO_CHUNK_FRAMES * 2);
+    let mut app_mix_scratch: Vec<f32> = Vec::with_capacity(AUDIO_CHUNK_FRAMES * 2);
+
+    // Master 48kHz presentation clock driven strictly by wall time minus a 40ms jitter cushion.
+    // Every emitted chunk is an exact 20ms (960-frame) slice so dual-clock WASAPI packet boundaries
+    // never inject zero-padded gaps or stretch the audio track relative to video.
     let mut next_audio_frame: i64 = 0;
     let mut last_reconnect_try = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(20));
-        sys_buf.clear();
-        app_mix.clear();
-        mic_buf.clear();
+        thread::sleep(Duration::from_millis(10));
 
         // Auto-reconnect invalidated endpoints & hot-attach newly started per-app processes (e.g. Discord)
         if last_reconnect_try.elapsed() >= Duration::from_secs(1) {
@@ -569,10 +739,12 @@ fn run_audio_loop(
                 let live_pids: HashSet<u32> =
                     find_root_pids_for_exes(&audio_app_exes).into_iter().collect();
                 app_caps.retain(|pid, _| live_pids.contains(pid));
+                app_fifos.retain(|pid, _| live_pids.contains(pid));
                 for pid in live_pids {
                     if !app_caps.contains_key(&pid) {
                         if let Ok(c) = WasapiCapture::open_process_loopback(pid) {
                             app_caps.insert(pid, c);
+                            app_fifos.entry(pid).or_insert_with(AudioStreamFifo::new);
                         }
                     }
                 }
@@ -584,17 +756,15 @@ fn run_audio_loop(
             }
         }
 
+        // Drain each WASAPI endpoint independently into its own FIFO
         if per_app {
             let mut dead_pids = Vec::new();
             for (&pid, cap) in &app_caps {
-                tmp_app_buf.clear();
-                match cap.read_samples(&mut tmp_app_buf) {
+                drain_buf.clear();
+                match cap.read_samples(&mut drain_buf) {
                     Ok(()) => {
-                        if tmp_app_buf.len() > app_mix.len() {
-                            app_mix.resize(tmp_app_buf.len(), 0);
-                        }
-                        for (i, &v) in tmp_app_buf.iter().enumerate() {
-                            app_mix[i] += v as i32;
+                        if let Some(fifo) = app_fifos.get_mut(&pid) {
+                            fifo.push_interleaved(&drain_buf);
                         }
                     }
                     Err(_) => {
@@ -604,81 +774,178 @@ fn run_audio_loop(
             }
             for pid in dead_pids {
                 app_caps.remove(&pid);
+                app_fifos.remove(&pid);
             }
         } else if let Some(ref sys) = sys_cap {
-            if let Err(hr) = sys.read_samples(&mut sys_buf) {
-                counters.set_error(format!(
-                    "系统音频设备切换/断开 (0x{:08X})，正在自动重连",
-                    hr as u32
-                ));
-                sys_cap = None;
-                last_reconnect_try = Instant::now();
+            drain_buf.clear();
+            match sys.read_samples(&mut drain_buf) {
+                Ok(()) => sys_fifo.push_interleaved(&drain_buf),
+                Err(hr) => {
+                    counters.set_error(format!(
+                        "系统音频设备切换/断开 (0x{:08X})，正在自动重连",
+                        hr as u32
+                    ));
+                    sys_cap = None;
+                    last_reconnect_try = Instant::now();
+                }
             }
         }
 
         if let Some(ref mic) = mic_cap {
-            if let Err(hr) = mic.read_samples(&mut mic_buf) {
-                counters.set_error(format!(
-                    "麦克风设备切换/断开 (0x{:08X})，正在自动重连",
-                    hr as u32
-                ));
-                mic_cap = None;
-                last_reconnect_try = Instant::now();
+            drain_buf.clear();
+            match mic.read_samples(&mut drain_buf) {
+                Ok(()) => mic_fifo.push_interleaved(&drain_buf),
+                Err(hr) => {
+                    counters.set_error(format!(
+                        "麦克风设备切换/断开 (0x{:08X})，正在自动重连",
+                        hr as u32
+                    ));
+                    mic_cap = None;
+                    last_reconnect_try = Instant::now();
+                }
             }
         }
 
-        let sys_len = if per_app { app_mix.len() } else { sys_buf.len() };
-        let total_samples = sys_len.max(mic_buf.len());
-        let (pcm_bytes, frames) = if total_samples == 0 {
-            // Keep 48kHz audio stream continuous during silent desktop/loading/reconnect intervals
-            // so the MP4 muxer never stalls waiting for audio samples.
-            let silent_frames = (AUDIO_SAMPLE_RATE / 50) as usize; // 20ms = 960 frames
-            let silent_bytes = vec![0u8; silent_frames * (AUDIO_CHANNELS as usize) * 2];
-            (silent_bytes, silent_frames as i64)
-        } else {
-            let mut bytes = Vec::with_capacity(total_samples * 2);
-            for i in 0..total_samples {
-                let s_raw = if per_app {
-                    *app_mix.get(i).unwrap_or(&0) as f32
-                } else {
-                    *sys_buf.get(i).unwrap_or(&0) as f32
-                };
-                let m_raw = *mic_buf.get(i).unwrap_or(&0) as f32;
-                let mixed = (s_raw * sys_vol + m_raw * mic_vol)
-                    .round()
-                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-                bytes.extend_from_slice(&mixed.to_le_bytes());
+        // Target master sample position lags wall clock by 40ms jitter buffer so both
+        // system playback and USB mic have arrived before we mix each 20ms slice.
+        let wall_frames = ((started_at.elapsed().as_nanos() * (AUDIO_SAMPLE_RATE as u128))
+            / 1_000_000_000u128) as i64;
+        let target_frames = wall_frames - (AUDIO_JITTER_BUFFER_FRAMES as i64);
+        if target_frames <= 0 {
+            continue;
+        }
+
+        // If the thread stalled >250ms behind wall clock, resync forward cleanly.
+        let max_lag_frames = (AUDIO_SAMPLE_RATE / 4) as i64; // 250ms
+        if target_frames - next_audio_frame > max_lag_frames {
+            next_audio_frame = target_frames - (AUDIO_CHUNK_FRAMES as i64);
+        }
+
+        let mut emitted = 0usize;
+        while target_frames - next_audio_frame >= (AUDIO_CHUNK_FRAMES as i64) && emitted < 4 {
+            let pcm_bytes = mix_fixed_chunk_bytes(
+                &mut sys_fifo,
+                &mut app_fifos,
+                per_app,
+                sys_vol,
+                &mut mic_fifo,
+                mic_vol,
+                AUDIO_CHUNK_FRAMES,
+                &mut sys_scratch,
+                &mut mic_scratch,
+                &mut app_mix_scratch,
+            );
+            let frames = AUDIO_CHUNK_FRAMES as i64;
+            let ts_hns = (next_audio_frame * 10_000_000) / (AUDIO_SAMPLE_RATE as i64);
+            let duration_hns = (frames * 10_000_000) / (AUDIO_SAMPLE_RATE as i64);
+            next_audio_frame += frames;
+            emitted += 1;
+
+            counters
+                .audio_samples
+                .fetch_add(frames as u64, Ordering::Relaxed);
+
+            let pkt = Packet::Audio {
+                pcm_bytes,
+                timestamp_hns: ts_hns,
+                duration_hns: duration_hns.max(1),
+            };
+            match tx.try_send(pkt) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => return,
             }
-            (bytes, (total_samples / (AUDIO_CHANNELS as usize)) as i64)
+        }
+    }
+}
+
+#[cfg(test)]
+mod audio_mixer_tests {
+    use super::*;
+
+    #[test]
+    fn staggered_dual_streams_have_zero_dropouts_and_exact_length() {
+        let mut sys_fifo = AudioStreamFifo::new();
+        let mut mic_fifo = AudioStreamFifo::new();
+        let mut app_fifos = HashMap::new();
+        let mut sys_scratch = Vec::new();
+        let mut mic_scratch = Vec::new();
+        let mut app_mix_scratch = Vec::new();
+
+        // Pre-fill 40ms jitter cushion with a continuous 440Hz sine wave on sys and 0 on mic
+        let mut sys_phase: usize = 0;
+        let gen_sine = |phase: &mut usize, frames: usize, amp: f32| -> Vec<i16> {
+            let mut v = Vec::with_capacity(frames * 2);
+            for _ in 0..frames {
+                let s = (((*phase as f32) * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin()
+                    * amp)
+                    .round() as i16;
+                v.push(s);
+                v.push(s);
+                *phase += 1;
+            }
+            v
         };
 
-        let duration_hns = (frames * 10_000_000) / (AUDIO_SAMPLE_RATE as i64);
-        let wall_hns = (started_at.elapsed().as_nanos() / 100) as i64;
-        let expected_start_hns = (wall_hns - duration_hns).max(0);
-        let mut ts_hns = (next_audio_frame * 10_000_000) / (AUDIO_SAMPLE_RATE as i64);
+        sys_fifo.push_interleaved(&gen_sine(&mut sys_phase, AUDIO_JITTER_BUFFER_FRAMES, 10_000.0));
+        mic_fifo.push_interleaved(&vec![0i16; AUDIO_JITTER_BUFFER_FRAMES * 2]);
 
-        // Resync forward if audio clock drifted >250ms behind wall clock (never jump backwards).
-        if expected_start_hns - ts_hns > 2_500_000 {
-            ts_hns = expected_start_hns;
-            next_audio_frame = (ts_hns * (AUDIO_SAMPLE_RATE as i64)) / 10_000_000;
-        }
-        next_audio_frame += frames;
+        // Simulate 100 chunks (2 seconds) where WASAPI packet lengths alternate 480 / 1440 frames on sys
+        // while mic delivers steady 960 frames (the exact condition that previously injected 10ms zero gaps).
+        let mut out_samples: Vec<i16> = Vec::new();
+        for tick in 0..100usize {
+            let sys_in_frames = if tick % 2 == 0 { 480 } else { 1440 };
+            sys_fifo.push_interleaved(&gen_sine(&mut sys_phase, sys_in_frames, 10_000.0));
+            mic_fifo.push_interleaved(&vec![0i16; AUDIO_CHUNK_FRAMES * 2]);
 
-        counters
-            .audio_samples
-            .fetch_add(frames as u64, Ordering::Relaxed);
-
-        let pkt = Packet::Audio {
-            pcm_bytes,
-            timestamp_hns: ts_hns,
-            duration_hns: duration_hns.max(1),
-        };
-        match tx.try_send(pkt) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                // Writer severely stalled; resync will happen naturally on next tick.
+            let bytes = mix_fixed_chunk_bytes(
+                &mut sys_fifo,
+                &mut app_fifos,
+                false,
+                1.0,
+                &mut mic_fifo,
+                1.0,
+                AUDIO_CHUNK_FRAMES,
+                &mut sys_scratch,
+                &mut mic_scratch,
+                &mut app_mix_scratch,
+            );
+            for pair in bytes.chunks_exact(2) {
+                out_samples.push(i16::from_le_bytes([pair[0], pair[1]]));
             }
-            Err(TrySendError::Disconnected(_)) => break,
         }
+
+        // Exact frame count: 100 * 960 = 96,000 stereo frames (zero timeline inflation)
+        assert_eq!(out_samples.len(), 100 * AUDIO_CHUNK_FRAMES * 2);
+
+        // Verify continuous sine wave has ZERO sudden dropouts (every 5ms window must stay loud)
+        let left: Vec<i16> = out_samples.iter().step_by(2).copied().collect();
+        for win in left.chunks_exact(240) {
+            let rms = ((win.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()) / 240.0).sqrt();
+            assert!(
+                rms > 6500.0,
+                "detected mid-audio dropout: 5ms RMS dropped to {rms:.1}"
+            );
+        }
+    }
+
+    #[test]
+    fn underrun_fades_smoothly_without_hard_cliff() {
+        let mut fifo = AudioStreamFifo::new();
+        // Push 200 frames of constant high amplitude (10000), then ask for 960 frames
+        fifo.push_interleaved(&vec![10_000i16; 200 * 2]);
+        let mut out = Vec::new();
+        fifo.pop_frames_into(AUDIO_CHUNK_FRAMES, &mut out);
+
+        // Last sample before silence should have faded down near 0 (not jump 10000 -> 0)
+        let last_active = out[(200 - 1) * 2];
+        let first_silent = out[200 * 2];
+        assert_eq!(first_silent, 0);
+        assert!(
+            (last_active as i32 - first_silent as i32).abs() < 400,
+            "hard cliff at underrun edge: {last_active} -> {first_silent}"
+        );
     }
 }

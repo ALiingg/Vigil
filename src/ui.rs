@@ -1562,9 +1562,10 @@ impl ClipLiteApp {
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
         if self.snap.recording {
             let eng = self.engine.clone();
-            self.notice = "正在封装 MP4...".into();
+            self.notice = "正在停止并封口 MP4...".into();
             cx.notify();
             std::thread::spawn(move || eng.stop_recording());
+            return;
         } else {
             match self.engine.start_manual(Some("Manual".into()), None) {
                 Ok(()) => {
@@ -11214,6 +11215,7 @@ impl Render for ClipLiteApp {
                                     .child(
                                         div()
                                             .w(px(260.))
+                                            .occlude()
                                             .child(Input::new(&self.input_search).small()),
                                     )
                                     .child(
@@ -11268,12 +11270,13 @@ impl Render for ClipLiteApp {
                                             ),
                                     ),
                             )
-                            // Right quick actions
+                            // Right quick actions (occlude prevents TitleBar WindowControlArea::Drag from swallowing clicks on Windows)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
+                                    .occlude()
                                     .when(self.tab == NavTab::Overview, |el| {
                                         el.child(
                                             Button::new("bar-toggle-inspector")
@@ -11304,7 +11307,9 @@ impl Render for ClipLiteApp {
                                     .child(
                                         div()
                                             .id("bar-toggle-rec")
+                                            .occlude()
                                             .cursor_pointer()
+                                            .hover(|s| s.opacity(0.88))
                                             .h(px(26.))
                                             .px_3()
                                             .rounded_full()

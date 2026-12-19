@@ -1,5 +1,5 @@
 #define MyAppName "Vigil"
-#define MyAppVersion "0.2.6"
+#define MyAppVersion "0.2.7"
 #define MyAppPublisher "Vigil"
 #define MyAppExeName "VigilRecorder.exe"
 #define LegacyExeName "Vigil.exe"
@@ -63,9 +63,27 @@ end;
 
 function InitializeSetup(): Boolean;
 var
-  ResultCode: Integer;
+  ResultCode, WaitStep: Integer;
+  StopFlag: String;
 begin
-  // Stop any running Vigil tray/UI process (current or legacy Vigil.exe) and wait for file handle release
+  // Signal running Vigil to cleanly finalize any active MP4 before upgrading
+  StopFlag := ExpandConstant('{userappdata}\Vigil\.graceful_stop');
+  if DirExists(ExpandConstant('{userappdata}\Vigil')) then
+  begin
+    SaveStringToFile(StopFlag, 'upgrade', False);
+    for WaitStep := 0 to 13 do
+    begin
+      Sleep(250);
+      if not FileExists(StopFlag) then
+      begin
+        // Give MF SinkWriter.Finalize() extra time to flush the moov atom cleanly
+        Sleep(1200);
+        Break;
+      end;
+    end;
+    DeleteFile(StopFlag);
+  end;
+  // Fallback force-stop for older builds or stuck processes
   Exec('taskkill.exe', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/F /IM {#LegacyExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(500);

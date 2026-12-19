@@ -362,6 +362,9 @@ fn run_tray_host(open_ui_on_start: bool) {
     };
     sync_hotkey(&engine.snapshot().config.bookmark_hotkey, &mut active_hotkey);
 
+    let graceful_stop_flag = config::AppConfig::config_path().parent().map(|d| d.join(".graceful_stop")).unwrap_or_else(|| std::path::PathBuf::from(".graceful_stop"));
+    let _ = std::fs::remove_file(&graceful_stop_flag);
+
     let mut msg = MSG::default();
     let mut hotkey_check_tick: u32 = 0;
     loop {
@@ -378,14 +381,19 @@ fn run_tray_host(open_ui_on_start: bool) {
             if msg.message == 0x0312 && msg.wParam.0 as i32 == HOTKEY_BOOKMARK_ID {
                 let _ = engine.add_bookmark();
             }
-            // WM_QUERYENDSESSION (0x0011), WM_QUIT (0x0012), WM_ENDSESSION (0x0016)
-            if matches!(msg.message, 0x0011 | 0x0012 | 0x0016) {
+            // WM_CLOSE (0x0010), WM_QUERYENDSESSION (0x0011), WM_QUIT (0x0012), WM_ENDSESSION (0x0016)
+            if matches!(msg.message, 0x0010 | 0x0011 | 0x0012 | 0x0016) {
                 system_ending = true;
             }
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        // Check graceful shutdown sentinel written by installer/updater before force-kill
+        if !system_ending && hotkey_check_tick % 4 == 0 && graceful_stop_flag.exists() {
+            let _ = std::fs::remove_file(&graceful_stop_flag);
+            system_ending = true;
         }
         if system_ending {
             update_stop.store(true, std::sync::atomic::Ordering::Release);
