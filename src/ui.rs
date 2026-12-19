@@ -463,6 +463,7 @@ pub struct ClipLiteApp {
     update_checking: bool,
     update_available: Option<updater::ReleaseInfo>,
     update_banner_dismissed: bool,
+    border_banner_dismissed: bool,
     update_show_notes: bool,
     update_status_text: String,
     update_last_checked_at: i64,
@@ -894,6 +895,7 @@ impl ClipLiteApp {
             update_checking: false,
             update_available: None,
             update_banner_dismissed: false,
+            border_banner_dismissed: false,
             update_show_notes: false,
             update_status_text: format!("当前版本 v{}", updater::CURRENT_VERSION),
             update_last_checked_at: 0,
@@ -1489,9 +1491,13 @@ impl ClipLiteApp {
             || snap.match_state != self.snap.match_state
             || snap.active_capture_mode != self.snap.active_capture_mode
             || snap.capture_warning != self.snap.capture_warning
+            || snap.border_warning != self.snap.border_warning
             || snap.last_error != self.snap.last_error;
 
         if snap.recording {
+            if !was_recording {
+                self.border_banner_dismissed = false;
+            }
             let delta = snap.total_frames.saturating_sub(self.last_frames);
             self.last_frames = snap.total_frames;
             // On the very first tick of a new recording, use elapsed_sec if smaller than dt_sec.
@@ -11353,6 +11359,80 @@ impl Render for ClipLiteApp {
                         ),
                 )
             })
+            .when(
+                rec && !self.snap.border_warning.is_empty() && !self.border_banner_dismissed,
+                |el| {
+                    let show_settings_btn = self.snap.border_warning.contains("系统设置");
+                    el.child(
+                        div()
+                            .w_full()
+                            .px_4()
+                            .py_1p5()
+                            .bg(hsla(38.0 / 360.0, 0.92, 0.50, 0.14))
+                            .border_b_1()
+                            .border_color(p.amber)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_semibold()
+                                            .text_color(p.amber)
+                                            .child("录屏黄框提示："),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_color(p.text_primary)
+                                            .child(self.snap.border_warning.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(show_settings_btn, |d| {
+                                        d.child(
+                                            Button::new("btn-open-border-privacy")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::ExternalLink)
+                                                .label("打开系统边框设置")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Err(e) =
+                                                        crate::capture::wgc::open_border_privacy_settings()
+                                                    {
+                                                        this.show_toast(e, true, cx);
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("btn-dismiss-border-banner")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("知道了")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.border_banner_dismissed = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
             // 2. Insights Capture Body: Left 76px Icon Rail + Right Full-Width Content
             .child(
                 div()

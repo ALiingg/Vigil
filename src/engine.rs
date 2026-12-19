@@ -26,6 +26,8 @@ pub struct EngineSnapshot {
     pub active_capture_mode: String,
     #[serde(default)]
     pub capture_warning: String,
+    #[serde(default)]
+    pub border_warning: String,
     pub match_state: String,
     pub elapsed_sec: f64,
     pub total_frames: u64,
@@ -667,6 +669,7 @@ impl RecorderEngine {
                 active_encoder: String::new(),
                 active_capture_mode: String::new(),
                 capture_warning: String::new(),
+                border_warning: String::new(),
                 match_state: String::new(),
                 elapsed_sec: 0.0,
                 total_frames: 0,
@@ -700,6 +703,12 @@ impl RecorderEngine {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+            let border_warning = sess
+                .counters
+                .border_warning
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             EngineSnapshot {
                 recording: true,
                 manual_mode: st.manual_mode,
@@ -708,6 +717,7 @@ impl RecorderEngine {
                 active_encoder: sess.active_encoder.clone(),
                 active_capture_mode,
                 capture_warning,
+                border_warning,
                 match_state: st.match_state.clone(),
                 elapsed_sec: sess.started_at.elapsed().as_secs_f64(),
                 total_frames: sess.counters.total_frames.load(Ordering::Relaxed),
@@ -736,6 +746,7 @@ impl RecorderEngine {
                     CaptureMode::Monitor => "主显示器".to_string(),
                 },
                 capture_warning: String::new(),
+                border_warning: String::new(),
                 match_state: st.match_state.clone(),
                 elapsed_sec: 0.0,
                 total_frames: 0,

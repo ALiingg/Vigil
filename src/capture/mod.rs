@@ -48,6 +48,7 @@ pub struct LiveCounters {
     pub last_error: std::sync::Mutex<String>,
     pub capture_mode_label: std::sync::Mutex<String>,
     pub capture_warning: std::sync::Mutex<String>,
+    pub border_warning: std::sync::Mutex<String>,
 }
 
 impl LiveCounters {
@@ -59,6 +60,7 @@ impl LiveCounters {
             last_error: std::sync::Mutex::new(String::new()),
             capture_mode_label: std::sync::Mutex::new(String::new()),
             capture_warning: std::sync::Mutex::new(String::new()),
+            border_warning: std::sync::Mutex::new(String::new()),
         }
     }
 
@@ -73,6 +75,12 @@ impl LiveCounters {
             *guard = mode_label;
         }
         if let Ok(mut guard) = self.capture_warning.lock() {
+            *guard = warning;
+        }
+    }
+
+    pub fn set_border_warning(&self, warning: String) {
+        if let Ok(mut guard) = self.border_warning.lock() {
             *guard = warning;
         }
     }

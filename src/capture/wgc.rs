@@ -5,8 +5,11 @@ use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
+use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::SizeInt32;
@@ -47,6 +50,9 @@ const STALL_REBUILD_THRESHOLD: Duration = Duration::from_secs(5);
 /// How often to retry upgrading a temporary monitor fallback back to `CreateForWindow`.
 const WINDOW_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const HRESULT_E_ACCESSDENIED: u32 = 0x8007_0005;
+const HRESULT_E_NOINTERFACE: u32 = 0x8000_4002;
+const HRESULT_REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
+const BORDERLESS_ACCESS_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// GPU texture slot owned by `WgcCapturer`'s pool.
 /// Automatically returns its underlying `ID3D11Texture2D` to the free pool once all `Arc` clones
@@ -197,8 +203,9 @@ impl WgcCapturer {
             let _ = free_tx.send((tex, rtv));
         }
 
-        let (frame_pool, session, session_closed) =
+        let (frame_pool, session, session_closed, border_warning) =
             start_capture_session(&winrt_device, &res.item, pool_size)?;
+        counters.set_border_warning(border_warning.unwrap_or_default());
         let now = Instant::now();
 
         Ok(Self {
@@ -239,8 +246,10 @@ impl WgcCapturer {
             Width: raw_size.Width.max(2),
             Height: raw_size.Height.max(2),
         };
-        let (frame_pool, session, session_closed) =
+        let (frame_pool, session, session_closed, border_warning) =
             start_capture_session(&self.winrt_device, &res.item, pool_size)?;
+        self.counters
+            .set_border_warning(border_warning.unwrap_or_default());
 
         self.item = res.item;
         self.frame_pool = frame_pool;
@@ -285,9 +294,11 @@ impl WgcCapturer {
                 if raw_size.Width < 200 || raw_size.Height < 150 {
                     return;
                 }
-                if let Ok((frame_pool, session, session_closed)) =
+                if let Ok((frame_pool, session, session_closed, border_warning)) =
                     start_capture_session(&self.winrt_device, &new_item, raw_size)
                 {
+                    self.counters
+                        .set_border_warning(border_warning.unwrap_or_default());
                     let _ = self.session.Close();
                     let _ = self.frame_pool.Close();
                     self.item = new_item;
@@ -476,11 +487,95 @@ fn resolve_target_hwnd(raw_hwnd: isize, pid: u32) -> isize {
     watcher::find_main_window_for_pid(pid).unwrap_or(0)
 }
 
+fn request_borderless_access() -> Result<AppCapabilityAccessStatus, u32> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("vigil-wgc-borderless".into())
+        .spawn(move || {
+            let co = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let res = GraphicsCaptureAccess::RequestAccessAsync(
+                GraphicsCaptureAccessKind::Borderless,
+            )
+            .and_then(|op| op.get())
+            .map_err(|e| e.code().0 as u32);
+            if co.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+            let _ = tx.send(res);
+        });
+    if spawned.is_err() {
+        return Err(0);
+    }
+    rx.recv_timeout(BORDERLESS_ACCESS_TIMEOUT).unwrap_or(Err(0))
+}
+
+fn classify_border_failure(
+    access: Result<AppCapabilityAccessStatus, u32>,
+    set_hr: Option<u32>,
+    still_required: Option<bool>,
+) -> Option<String> {
+    if set_hr.is_none() && still_required != Some(true) {
+        return None;
+    }
+
+    if matches!(
+        access,
+        Ok(AppCapabilityAccessStatus::DeniedByUser | AppCapabilityAccessStatus::DeniedBySystem)
+    ) {
+        return Some(
+            "Windows 隐私设置禁止隐藏录屏黄框（请在「系统设置 → 隐私和安全性 → 屏幕截图边框」开启「允许桌面应用关闭屏幕截图边框」）"
+                .to_string(),
+        );
+    }
+
+    let unsupported_hr = |hr: u32| hr == HRESULT_E_NOINTERFACE || hr == HRESULT_REGDB_E_CLASSNOTREG;
+    if set_hr.is_some_and(unsupported_hr) || matches!(access, Err(hr) if unsupported_hr(hr)) {
+        return Some(
+            "当前 Windows 版本不支持关闭 WGC 录屏黄框（Windows 10 系统强制显示，升级至 Windows 11 后可自动隐藏）"
+                .to_string(),
+        );
+    }
+
+    Some(
+        "未能关闭 WGC 录屏黄框（请检查「系统设置 → 隐私和安全性 → 屏幕截图边框」是否允许桌面应用关闭边框）"
+            .to_string(),
+    )
+}
+
+fn disable_capture_border(session: &GraphicsCaptureSession) -> Option<String> {
+    let access = request_borderless_access();
+    let set_hr = session.SetIsBorderRequired(false).err().map(|e| e.code().0 as u32);
+    let still_required = session.IsBorderRequired().ok();
+    classify_border_failure(access, set_hr, still_required)
+}
+
+/// Open Windows 11 Privacy → Screenshot borders settings page directly.
+pub fn open_border_privacy_settings() -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+
+    let uri = HSTRING::from("ms-settings:privacy-graphicscapturewithoutborder");
+    let hinst = unsafe { ShellExecuteW(None, w!("open"), &uri, None, None, SW_SHOWNORMAL) };
+    if (hinst.0 as isize) <= 32 {
+        return Err(format!("打开系统设置失败 (ShellExecuteW={})", hinst.0 as isize));
+    }
+    Ok(())
+}
+
 fn start_capture_session(
     winrt_device: &IDirect3DDevice,
     item: &GraphicsCaptureItem,
     size: SizeInt32,
-) -> Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession, Arc<AtomicBool>), String> {
+) -> Result<
+    (
+        Direct3D11CaptureFramePool,
+        GraphicsCaptureSession,
+        Arc<AtomicBool>,
+        Option<String>,
+    ),
+    String,
+> {
     let closed_flag = Arc::new(AtomicBool::new(false));
     let closed_cb = closed_flag.clone();
     let _ = item.Closed(&TypedEventHandler::new(move |_, _| {
@@ -500,14 +595,14 @@ fn start_capture_session(
         .CreateCaptureSession(item)
         .map_err(|e| format!("创建 WGC CaptureSession 失败: {e}"))?;
 
-    let _ = session.SetIsBorderRequired(false);
+    let border_warning = disable_capture_border(&session);
     let _ = session.SetIsCursorCaptureEnabled(true);
 
     session
         .StartCapture()
         .map_err(|e| format!("启动 WGC 捕获失败: {e}"))?;
 
-    Ok((frame_pool, session, closed_flag))
+    Ok((frame_pool, session, closed_flag, border_warning))
 }
 
 impl Drop for WgcCapturer {
@@ -599,5 +694,49 @@ fn primary_screen_size() -> (u32, u32) {
         (w as u32, h as u32)
     } else {
         (1920, 1080)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn border_failure_classification_distinguishes_privacy_and_win10() {
+        assert_eq!(
+            classify_border_failure(Ok(AppCapabilityAccessStatus::Allowed), None, Some(false)),
+            None
+        );
+        let denied = classify_border_failure(
+            Ok(AppCapabilityAccessStatus::DeniedByUser),
+            Some(HRESULT_E_ACCESSDENIED),
+            Some(true),
+        )
+        .unwrap();
+        assert!(denied.contains("隐私设置"));
+
+        let win10 = classify_border_failure(
+            Err(HRESULT_REGDB_E_CLASSNOTREG),
+            Some(HRESULT_E_NOINTERFACE),
+            None,
+        )
+        .unwrap();
+        assert!(win10.contains("Windows 10"));
+
+        let still_on = classify_border_failure(
+            Ok(AppCapabilityAccessStatus::Allowed),
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert!(still_on.contains("屏幕截图边框"));
+    }
+
+    #[test]
+    fn live_borderless_access_completes_quickly() {
+        let t0 = Instant::now();
+        let res = request_borderless_access();
+        let elapsed = t0.elapsed();
+        println!("request_borderless_access => {res:?} in {elapsed:?}");
+        assert!(elapsed < BORDERLESS_ACCESS_TIMEOUT);
     }
 }
