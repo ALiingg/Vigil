@@ -46,6 +46,8 @@ pub struct LiveCounters {
     pub dropped_frames: AtomicU64,
     pub audio_samples: AtomicU64,
     pub last_error: std::sync::Mutex<String>,
+    pub capture_mode_label: std::sync::Mutex<String>,
+    pub capture_warning: std::sync::Mutex<String>,
 }
 
 impl LiveCounters {
@@ -55,12 +57,23 @@ impl LiveCounters {
             dropped_frames: AtomicU64::new(0),
             audio_samples: AtomicU64::new(0),
             last_error: std::sync::Mutex::new(String::new()),
+            capture_mode_label: std::sync::Mutex::new(String::new()),
+            capture_warning: std::sync::Mutex::new(String::new()),
         }
     }
 
     pub fn set_error(&self, msg: String) {
         if let Ok(mut guard) = self.last_error.lock() {
             *guard = msg;
+        }
+    }
+
+    pub fn set_capture_status(&self, mode_label: String, warning: String) {
+        if let Ok(mut guard) = self.capture_mode_label.lock() {
+            *guard = mode_label;
+        }
+        if let Ok(mut guard) = self.capture_warning.lock() {
+            *guard = warning;
         }
     }
 }
@@ -126,7 +139,7 @@ impl RecordingSession {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                let capturer = match WgcCapturer::new(target) {
+                let capturer = match WgcCapturer::new(target, counters_v.clone()) {
                     Ok(c) => c,
                     Err(e) => {
                         let _ = dim_tx.send(Err(e));

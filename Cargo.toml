@@ -1,6 +1,6 @@
 [package]
 name = "vigil"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 description = "Vigil — Pure-Rust Windows game recorder (WGC + Media Foundation + WASAPI) with Argus-style GPUI"
 
@@ -17,6 +17,7 @@ ruzstd = "0.7"
 image = { version = "0.25", default-features = false }
 tray-icon = "0.21"
 ureq = { version = "2", features = ["json"] }
+sha2 = "0.10"
 windows-core = "0.61"
 
 [dependencies.windows]

@@ -15,6 +15,7 @@ mod picker;
 mod r6_rec;
 mod storage;
 mod ui;
+mod updater;
 mod uploader;
 mod watcher;
 
@@ -105,14 +106,16 @@ fn run_ui_process() {
         });
 }
 
-fn spawn_ui_child(port: u16, secret: &str) -> Option<Child> {
+fn spawn_ui_child(port: u16, secret: &str, open_update_check: bool) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
-    Command::new(exe)
-        .arg("--ui")
+    let mut cmd = Command::new(exe);
+    cmd.arg("--ui")
         .env("CLIPLITE_IPC_PORT", port.to_string())
-        .env("CLIPLITE_IPC_SECRET", secret)
-        .spawn()
-        .ok()
+        .env("CLIPLITE_IPC_SECRET", secret);
+    if open_update_check {
+        cmd.env("VIGIL_CHECK_UPDATE", "1");
+    }
+    cmd.spawn().ok()
 }
 
 fn run_smoke_test(out_path: String) {
@@ -243,15 +246,17 @@ fn run_tray_host(open_ui_on_start: bool) {
     let item_open = MenuItem::new("打开 Vigil", true, None);
     let item_toggle = MenuItem::new("开始 / 停止录制", true, None);
     let item_folder = MenuItem::new("打开录像目录", true, None);
+    let item_update = MenuItem::new("检查更新", true, None);
     let item_quit = MenuItem::new("彻底退出", true, None);
-    let _ = menu.append_items(&[&item_open, &item_toggle, &item_folder, &item_quit]);
+    let _ = menu.append_items(&[&item_open, &item_toggle, &item_folder, &item_update, &item_quit]);
 
     let id_open = item_open.id().clone();
     let id_toggle = item_toggle.id().clone();
     let id_folder = item_folder.id().clone();
+    let id_update = item_update.id().clone();
     let id_quit = item_quit.id().clone();
 
-    let _tray: TrayIcon = TrayIconBuilder::new()
+    let tray: TrayIcon = TrayIconBuilder::new()
         .with_icon(build_tray_icon())
         .with_tooltip("Vigil · Pure Rust 原生游戏录制")
         .with_menu(Box::new(menu))
@@ -259,8 +264,67 @@ fn run_tray_host(open_ui_on_start: bool) {
         .build()
         .expect("tray");
 
+    // Apply any already-cached newer release to tray tooltip/menu immediately
+    {
+        let cfg = engine.snapshot().config;
+        if cfg.auto_check_updates {
+            if let (_, Some(rel)) = updater::load_cached_state(&cfg.update_repo) {
+                if rel.version != cfg.ignored_update_version {
+                    item_update.set_text(format!("发现新版本 v{}（点击更新）", rel.version));
+                    let _ = tray.set_tooltip(Some(format!(
+                        "Vigil · 发现新版本 v{}（点击打开更新）",
+                        rel.version
+                    )));
+                }
+            }
+        }
+    }
+
+    // Lightweight background release watcher (runs 12s after startup, then every 6h)
+    let update_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (update_tx, update_rx) = std::sync::mpsc::channel::<Option<updater::ReleaseInfo>>();
+    {
+        let eng_u = engine.clone();
+        let stop_u = update_stop.clone();
+        std::thread::spawn(move || {
+            let sleep_interruptible = |secs: u64, stop: &std::sync::atomic::AtomicBool| -> bool {
+                for _ in 0..secs {
+                    if stop.load(std::sync::atomic::Ordering::Acquire) {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                !stop.load(std::sync::atomic::Ordering::Acquire)
+            };
+
+            if !sleep_interruptible(12, &stop_u) {
+                return;
+            }
+            loop {
+                let cfg = eng_u.snapshot().config;
+                if cfg.auto_check_updates {
+                    if let Ok(res) = updater::check_for_updates(false, &cfg.update_repo, &cfg.update_github_token) {
+                        match res {
+                            updater::UpdateCheckResult::Available { release, .. }
+                                if release.version != cfg.ignored_update_version =>
+                            {
+                                let _ = update_tx.send(Some(release));
+                            }
+                            _ => {
+                                let _ = update_tx.send(None);
+                            }
+                        }
+                    }
+                }
+                if !sleep_interruptible(6 * 3600, &stop_u) {
+                    break;
+                }
+            }
+        });
+    }
+
     let mut ui_child: Option<Child> = if open_ui_on_start {
-        spawn_ui_child(ipc_port, &ipc_secret)
+        spawn_ui_child(ipc_port, &ipc_secret, false)
     } else {
         None
     };
@@ -324,6 +388,7 @@ fn run_tray_host(open_ui_on_start: bool) {
             }
         }
         if system_ending {
+            update_stop.store(true, std::sync::atomic::Ordering::Release);
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(
                     None,
@@ -345,7 +410,21 @@ fn run_tray_host(open_ui_on_start: bool) {
             }
         }
 
+        while let Ok(maybe_rel) = update_rx.try_recv() {
+            if let Some(rel) = maybe_rel {
+                item_update.set_text(format!("发现新版本 v{}（点击更新）", rel.version));
+                let _ = tray.set_tooltip(Some(format!(
+                    "Vigil · 发现新版本 v{}（点击打开更新）",
+                    rel.version
+                )));
+            } else {
+                item_update.set_text("检查更新");
+                let _ = tray.set_tooltip(Some("Vigil · Pure Rust 原生游戏录制"));
+            }
+        }
+
         let mut want_open = false;
+        let mut want_update_open = false;
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -373,6 +452,9 @@ fn run_tray_host(open_ui_on_start: bool) {
             } else if ev.id == id_folder {
                 let dir = engine.snapshot().config.output_dir;
                 let _ = storage::reveal_in_explorer(&dir);
+            } else if ev.id == id_update {
+                want_open = true;
+                want_update_open = true;
             } else if ev.id == id_quit {
                 want_quit = true;
             }
@@ -382,11 +464,12 @@ fn run_tray_host(open_ui_on_start: bool) {
             if let Some(ref child) = ui_child {
                 bring_pid_window_to_front(child.id());
             } else {
-                ui_child = spawn_ui_child(ipc_port, &ipc_secret);
+                ui_child = spawn_ui_child(ipc_port, &ipc_secret, want_update_open);
             }
         }
 
         if want_quit {
+            update_stop.store(true, std::sync::atomic::Ordering::Release);
             if let Some(ref mut child) = ui_child {
                 let _ = child.kill();
             }

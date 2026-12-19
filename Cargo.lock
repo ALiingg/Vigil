@@ -7759,7 +7759,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vigil"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -7767,6 +7767,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tray-icon",
  "ureq",
  "windows 0.61.3",

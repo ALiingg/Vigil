@@ -22,6 +22,10 @@ pub struct EngineSnapshot {
     pub active_game: String,
     pub active_file: String,
     pub active_encoder: String,
+    #[serde(default)]
+    pub active_capture_mode: String,
+    #[serde(default)]
+    pub capture_warning: String,
     pub match_state: String,
     pub elapsed_sec: f64,
     pub total_frames: u64,
@@ -117,7 +121,7 @@ impl RecorderEngine {
                     } else {
                         None
                     };
-                    let mut start_req: Option<(String, Option<isize>)> = None;
+                    let mut start_req: Option<(String, Option<(isize, u32)>)> = None;
                     let mut should_stop = false;
 
                     {
@@ -173,11 +177,11 @@ impl RecorderEngine {
                                                 should_stop = true;
                                             }
                                         } else {
-                                            let hwnd = match st.config.capture_mode {
-                                                CaptureMode::GameWindow => Some(game.hwnd),
+                                            let target_win = match st.config.capture_mode {
+                                                CaptureMode::GameWindow => Some((game.hwnd, game.pid)),
                                                 CaptureMode::Monitor => None,
                                             };
-                                            start_req = Some((game.exe_name, hwnd));
+                                            start_req = Some((game.exe_name, target_win));
                                         }
                                     } else if st.session.is_some() {
                                         should_stop = true;
@@ -256,13 +260,20 @@ impl RecorderEngine {
 
     pub fn start_manual(&self, target_label: Option<String>, hwnd: Option<isize>) -> Result<(), String> {
         let label = target_label.unwrap_or_else(|| "Manual".to_string());
-        self.start_recording_internal(label, hwnd, true)
+        let target_win = hwnd.and_then(|h| {
+            if h != 0 {
+                Some((h, watcher::pid_for_hwnd(h)))
+            } else {
+                None
+            }
+        });
+        self.start_recording_internal(label, target_win, true)
     }
 
     fn start_recording_internal(
         &self,
         game_label: String,
-        target_hwnd: Option<isize>,
+        target_window: Option<(isize, u32)>,
         manual: bool,
     ) -> Result<(), String> {
         let (cfg, already_recording) = {
@@ -294,8 +305,8 @@ impl RecorderEngine {
         // Enforce storage quota before starting a new recording
         storage::prune_if_needed(&cfg.output_dir, cfg.max_storage_gb, Some(&out_path));
 
-        let target = match target_hwnd {
-            Some(h) if h != 0 => CaptureTarget::Window(h),
+        let target = match target_window {
+            Some((h, pid)) if h != 0 || pid != 0 => CaptureTarget::Window { hwnd: h, pid },
             _ => CaptureTarget::PrimaryMonitor,
         };
 
@@ -654,6 +665,8 @@ impl RecorderEngine {
                 active_game: String::new(),
                 active_file: String::new(),
                 active_encoder: String::new(),
+                active_capture_mode: String::new(),
+                capture_warning: String::new(),
                 match_state: String::new(),
                 elapsed_sec: 0.0,
                 total_frames: 0,
@@ -675,12 +688,26 @@ impl RecorderEngine {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
+            let active_capture_mode = sess
+                .counters
+                .capture_mode_label
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let capture_warning = sess
+                .counters
+                .capture_warning
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             EngineSnapshot {
                 recording: true,
                 manual_mode: st.manual_mode,
                 active_game: st.active_game.clone(),
                 active_file: sess.output_path.clone(),
                 active_encoder: sess.active_encoder.clone(),
+                active_capture_mode,
+                capture_warning,
                 match_state: st.match_state.clone(),
                 elapsed_sec: sess.started_at.elapsed().as_secs_f64(),
                 total_frames: sess.counters.total_frames.load(Ordering::Relaxed),
@@ -704,6 +731,11 @@ impl RecorderEngine {
                 active_game: String::new(),
                 active_file: String::new(),
                 active_encoder: format!("MF {} 硬件编码 (待命)", st.config.codec.short_name()),
+                active_capture_mode: match st.config.capture_mode {
+                    CaptureMode::GameWindow => "仅游戏窗口".to_string(),
+                    CaptureMode::Monitor => "主显示器".to_string(),
+                },
+                capture_warning: String::new(),
                 match_state: st.match_state.clone(),
                 elapsed_sec: 0.0,
                 total_frames: 0,
@@ -805,12 +837,12 @@ impl RecorderEngine {
             };
 
             if should_record_now {
-                let hwnd = match st.config.capture_mode {
-                    CaptureMode::GameWindow => Some(game.hwnd),
+                let target_win = match st.config.capture_mode {
+                    CaptureMode::GameWindow => Some((game.hwnd, game.pid)),
                     CaptureMode::Monitor => None,
                 };
                 (
-                    Some((game.exe_name.clone(), hwnd)),
+                    Some((game.exe_name.clone(), target_win)),
                     format!("检测到 {} 正在游戏中（{}），已立即开始录制！", game.exe_name, label),
                 )
             } else {

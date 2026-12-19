@@ -9,7 +9,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GetWindowPlacement, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WINDOWPLACEMENT,
 };
 use windows::core::BOOL;
 
@@ -213,11 +213,12 @@ pub fn find_matching_game(
     let pid_map = snapshot_pid_exe_map();
     for (pid, exe) in pid_map {
         if watchlist.iter().any(|w| w.eq_ignore_ascii_case(&exe)) {
+            let resolved_hwnd = find_main_window_for_pid(pid).unwrap_or(0);
             return Some(WindowProcess {
                 exe_name: exe.clone(),
                 window_title: exe,
                 pid,
-                hwnd: 0,
+                hwnd: resolved_hwnd,
                 is_fullscreen: false,
                 is_foreground: false,
             });
@@ -237,4 +238,121 @@ pub fn find_matching_game(
     }
 
     None
+}
+
+/// Find the main visible top-level window HWND for a given PID — INCLUDING minimized (`IsIconic`)
+/// windows — so games Alt-Tabbed during loading still retain their real HWND for window capture.
+pub fn find_main_window_for_pid(target_pid: u32) -> Option<isize> {
+    if target_pid == 0 {
+        return None;
+    }
+    struct PidFindCtx {
+        target_pid: u32,
+        best_hwnd: isize,
+        best_score: (bool, bool, i64),
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut PidFindCtx) };
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != ctx.target_pid {
+            return BOOL(1);
+        }
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let has_title = unsafe { GetWindowTextLengthW(hwnd) } > 0;
+        let not_iconic = !unsafe { IsIconic(hwnd) }.as_bool();
+        let (w, h) = window_normal_size(hwnd.0 as isize).unwrap_or_else(|| {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+                ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
+            } else {
+                (0, 0)
+            }
+        });
+        if w < 200 || h < 150 {
+            return BOOL(1);
+        }
+        let area = (w as i64).saturating_mul(h as i64);
+        let score = (not_iconic, has_title, area);
+        if ctx.best_hwnd == 0 || score > ctx.best_score {
+            ctx.best_hwnd = hwnd.0 as isize;
+            ctx.best_score = score;
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = PidFindCtx {
+        target_pid,
+        best_hwnd: 0,
+        best_score: (false, false, 0),
+    };
+    let _ = unsafe { EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize)) };
+    if ctx.best_hwnd != 0 {
+        Some(ctx.best_hwnd)
+    } else {
+        None
+    }
+}
+
+/// Return the restored (normal) width & height of a window even if it is currently minimized.
+pub fn window_normal_size(raw_hwnd: isize) -> Option<(u32, u32)> {
+    if raw_hwnd == 0 {
+        return None;
+    }
+    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return None;
+    }
+    if !unsafe { IsIconic(hwnd) }.as_bool() {
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+            let w = (r.right - r.left).max(0) as u32;
+            let h = (r.bottom - r.top).max(0) as u32;
+            if w >= 200 && h >= 150 {
+                return Some((w, h));
+            }
+        }
+    }
+    let mut wp = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+        let r = wp.rcNormalPosition;
+        let w = (r.right - r.left).max(0) as u32;
+        let h = (r.bottom - r.top).max(0) as u32;
+        if w >= 200 && h >= 150 {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+pub fn is_window_valid(raw_hwnd: isize) -> bool {
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+pub fn is_window_minimized(raw_hwnd: isize) -> bool {
+    if raw_hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    unsafe { IsIconic(hwnd) }.as_bool()
+}
+
+pub fn pid_for_hwnd(raw_hwnd: isize) -> u32 {
+    if raw_hwnd == 0 {
+        return 0;
+    }
+    let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
 }

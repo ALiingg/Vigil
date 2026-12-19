@@ -27,12 +27,16 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 use windows::core::Interface;
+
+use super::LiveCounters;
+use crate::watcher;
 
 #[derive(Clone, Copy, Debug)]
 pub enum CaptureTarget {
     PrimaryMonitor,
-    Window(isize),
+    Window { hwnd: isize, pid: u32 },
 }
 
 const GPU_POOL_LEN: usize = 10;
@@ -40,6 +44,9 @@ const WGC_FRAME_POOL_BUFFERS: i32 = 3;
 /// If WGC produces zero new frames for this long, proactively rebuild the capture session
 /// (recovers from exclusive-fullscreen / DWM / MPO transitions without interrupting encoding).
 const STALL_REBUILD_THRESHOLD: Duration = Duration::from_secs(5);
+/// How often to retry upgrading a temporary monitor fallback back to `CreateForWindow`.
+const WINDOW_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+const HRESULT_E_ACCESSDENIED: u32 = 0x8007_0005;
 
 /// GPU texture slot owned by `WgcCapturer`'s pool.
 /// Automatically returns its underlying `ID3D11Texture2D` to the free pool once all `Arc` clones
@@ -62,15 +69,27 @@ pub enum GrabOutcome {
     PoolExhausted,
 }
 
+struct CaptureItemResult {
+    item: GraphicsCaptureItem,
+    using_window: bool,
+    active_hwnd: isize,
+    fallback_warning: Option<String>,
+    access_denied: bool,
+}
+
 pub struct WgcCapturer {
     pub d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
     target: CaptureTarget,
+    counters: Arc<LiveCounters>,
     item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     session_closed: Arc<AtomicBool>,
+    using_window: bool,
+    fallback_access_denied: bool,
+    last_window_retry_at: Instant,
     free_rx: Receiver<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)>,
     free_tx: Sender<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)>,
     last_content_size: SizeInt32,
@@ -81,7 +100,7 @@ pub struct WgcCapturer {
 }
 
 impl WgcCapturer {
-    pub fn new(target: CaptureTarget) -> Result<Self, String> {
+    pub fn new(target: CaptureTarget, counters: Arc<LiveCounters>) -> Result<Self, String> {
         let mut d3d_device: Option<ID3D11Device> = None;
         let mut d3d_context: Option<ID3D11DeviceContext> = None;
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -124,14 +143,32 @@ impl WgcCapturer {
             .cast()
             .map_err(|e| format!("转换 IDirect3DDevice 失败: {e}"))?;
 
-        let item = create_capture_item(target)?;
-        let raw_size = item
+        let res = create_capture_item(target)?;
+        publish_capture_status(&counters, target, &res);
+
+        let raw_size = res
+            .item
             .Size()
             .map_err(|e| format!("获取捕获目标尺寸失败: {e}"))?;
 
+        // Protect encoder resolution if a game window is currently minimized (iconic 160x28 bar):
+        // use its restored placement dimensions (or primary screen size) so restoring the game
+        // later fills the full-resolution recording instead of staying locked at tiny dimensions.
+        let (enc_w_raw, enc_h_raw) =
+            if res.using_window && (raw_size.Width < 320 || raw_size.Height < 240) {
+                watcher::window_normal_size(res.active_hwnd)
+                    .unwrap_or_else(primary_screen_size)
+            } else {
+                (raw_size.Width.max(2) as u32, raw_size.Height.max(2) as u32)
+            };
+
         // H.264 / HEVC hardware encoders require even width and height.
-        let width = ((raw_size.Width.max(2)) as u32) & !1;
-        let height = ((raw_size.Height.max(2)) as u32) & !1;
+        let width = (enc_w_raw.max(2)) & !1;
+        let height = (enc_h_raw.max(2)) & !1;
+        let pool_size = SizeInt32 {
+            Width: raw_size.Width.max(2),
+            Height: raw_size.Height.max(2),
+        };
 
         // Pre-allocate a small ring of GPU-only BGRA textures (zero system RAM copies).
         let tex_desc = D3D11_TEXTURE2D_DESC {
@@ -161,7 +198,7 @@ impl WgcCapturer {
         }
 
         let (frame_pool, session, session_closed) =
-            start_capture_session(&winrt_device, &item, raw_size)?;
+            start_capture_session(&winrt_device, &res.item, pool_size)?;
         let now = Instant::now();
 
         Ok(Self {
@@ -169,13 +206,17 @@ impl WgcCapturer {
             d3d_context,
             winrt_device,
             target,
-            item,
+            counters,
+            item: res.item,
             frame_pool,
             session,
             session_closed,
+            using_window: res.using_window,
+            fallback_access_denied: res.access_denied,
+            last_window_retry_at: now,
             free_rx,
             free_tx,
-            last_content_size: raw_size,
+            last_content_size: pool_size,
             last_frame_at: now,
             last_rebuild_at: now,
             width,
@@ -190,24 +231,93 @@ impl WgcCapturer {
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
 
-        let item = create_capture_item(self.target)?;
-        let raw_size = item
-            .Size()
-            .unwrap_or(self.last_content_size);
-        let (frame_pool, session, session_closed) =
-            start_capture_session(&self.winrt_device, &item, raw_size)?;
+        let res = create_capture_item(self.target)?;
+        publish_capture_status(&self.counters, self.target, &res);
 
-        self.item = item;
+        let raw_size = res.item.Size().unwrap_or(self.last_content_size);
+        let pool_size = SizeInt32 {
+            Width: raw_size.Width.max(2),
+            Height: raw_size.Height.max(2),
+        };
+        let (frame_pool, session, session_closed) =
+            start_capture_session(&self.winrt_device, &res.item, pool_size)?;
+
+        self.item = res.item;
         self.frame_pool = frame_pool;
         self.session = session;
         self.session_closed = session_closed;
-        self.last_content_size = raw_size;
+        self.using_window = res.using_window;
+        self.fallback_access_denied = res.access_denied;
+        self.last_content_size = pool_size;
         Ok(())
+    }
+
+    /// If the user requested `CaptureTarget::Window` and we temporarily fell back to `PrimaryMonitor`
+    /// (e.g. game was minimized or still creating its window), periodically attempt to switch back
+    /// to the game window once it becomes visible and capturable.
+    fn try_upgrade_to_window_capture(&mut self) {
+        let CaptureTarget::Window { hwnd, pid } = self.target else {
+            return;
+        };
+        if self.using_window || self.fallback_access_denied {
+            return;
+        }
+        if self.last_window_retry_at.elapsed() < WINDOW_RETRY_INTERVAL {
+            return;
+        }
+        self.last_window_retry_at = Instant::now();
+
+        let cand_hwnd = resolve_target_hwnd(hwnd, pid);
+        if cand_hwnd == 0 || watcher::is_window_minimized(cand_hwnd) {
+            return;
+        }
+
+        let Ok(interop) =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        else {
+            return;
+        };
+        match unsafe {
+            interop.CreateForWindow::<GraphicsCaptureItem>(HWND(cand_hwnd as *mut core::ffi::c_void))
+        } {
+            Ok(new_item) => {
+                let raw_size = new_item.Size().unwrap_or(self.last_content_size);
+                if raw_size.Width < 200 || raw_size.Height < 150 {
+                    return;
+                }
+                if let Ok((frame_pool, session, session_closed)) =
+                    start_capture_session(&self.winrt_device, &new_item, raw_size)
+                {
+                    let _ = self.session.Close();
+                    let _ = self.frame_pool.Close();
+                    self.item = new_item;
+                    self.frame_pool = frame_pool;
+                    self.session = session;
+                    self.session_closed = session_closed;
+                    self.using_window = true;
+                    self.last_content_size = raw_size;
+                    self.last_rebuild_at = Instant::now();
+                    self.counters.set_capture_status("仅游戏窗口".to_string(), String::new());
+                }
+            }
+            Err(e) => {
+                if (e.code().0 as u32) == HRESULT_E_ACCESSDENIED {
+                    self.fallback_access_denied = true;
+                    self.counters.set_capture_status(
+                        "已回退主显示器".to_string(),
+                        "目标游戏为管理员权限，普通权限 Vigil 无法捕获其窗口（请以管理员身份运行 Vigil）"
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
 
     /// Copy the latest WGC frame GPU-to-GPU into a free texture from our pool (zero CPU copies,
     /// zero concurrent overwrite races). Automatically recovers if WGC stalls or closes.
     pub fn try_grab_gpu_texture(&mut self) -> Result<GrabOutcome, String> {
+        self.try_upgrade_to_window_capture();
+
         let mut need_rebuild = self.session_closed.load(Ordering::Acquire);
         let mut latest = None;
 
@@ -337,6 +447,35 @@ impl WgcCapturer {
     }
 }
 
+fn publish_capture_status(
+    counters: &LiveCounters,
+    requested: CaptureTarget,
+    res: &CaptureItemResult,
+) {
+    match requested {
+        CaptureTarget::PrimaryMonitor => {
+            counters.set_capture_status("主显示器".to_string(), String::new());
+        }
+        CaptureTarget::Window { .. } => {
+            if res.using_window {
+                counters.set_capture_status("仅游戏窗口".to_string(), String::new());
+            } else {
+                counters.set_capture_status(
+                    "已回退主显示器".to_string(),
+                    res.fallback_warning.clone().unwrap_or_default(),
+                );
+            }
+        }
+    }
+}
+
+fn resolve_target_hwnd(raw_hwnd: isize, pid: u32) -> isize {
+    if watcher::is_window_valid(raw_hwnd) {
+        return raw_hwnd;
+    }
+    watcher::find_main_window_for_pid(pid).unwrap_or(0)
+}
+
 fn start_capture_session(
     winrt_device: &IDirect3DDevice,
     item: &GraphicsCaptureItem,
@@ -378,29 +517,87 @@ impl Drop for WgcCapturer {
     }
 }
 
-fn create_capture_item(target: CaptureTarget) -> Result<GraphicsCaptureItem, String> {
+fn create_capture_item(target: CaptureTarget) -> Result<CaptureItemResult, String> {
     let interop: IGraphicsCaptureItemInterop =
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| format!("获取 IGraphicsCaptureItemInterop 失败: {e}"))?;
 
     match target {
-        CaptureTarget::Window(raw_hwnd) if raw_hwnd != 0 => {
-            let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
-            if let Ok(item) = unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(hwnd) } {
-                return Ok(item);
+        CaptureTarget::Window { hwnd, pid } => {
+            let eff_hwnd = resolve_target_hwnd(hwnd, pid);
+            let mut access_denied = false;
+            let warning: Option<String>;
+
+            if eff_hwnd != 0 {
+                let win_hwnd = HWND(eff_hwnd as *mut core::ffi::c_void);
+                match unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(win_hwnd) } {
+                    Ok(item) => {
+                        return Ok(CaptureItemResult {
+                            item,
+                            using_window: true,
+                            active_hwnd: eff_hwnd,
+                            fallback_warning: None,
+                            access_denied: false,
+                        });
+                    }
+                    Err(e) => {
+                        if (e.code().0 as u32) == HRESULT_E_ACCESSDENIED {
+                            access_denied = true;
+                            warning = Some(
+                                "目标游戏为管理员权限，普通权限 Vigil 无法捕获其窗口（已暂回退主显示器，请以管理员身份运行 Vigil）"
+                                    .to_string(),
+                            );
+                        } else {
+                            warning = Some(format!(
+                                "游戏窗口捕获暂不可用 ({})，已暂回退主显示器并将在窗口恢复后自动切回",
+                                e.code()
+                            ));
+                        }
+                    }
+                }
+            } else {
+                warning = Some(
+                    "开录时未找到游戏可见窗口（可能最小化或加载中），已暂回退主显示器并将在切回游戏后自动切回窗口捕获"
+                        .to_string(),
+                );
             }
+
             let hmon = primary_monitor();
-            unsafe { interop.CreateForMonitor(hmon) }
-                .map_err(|e| format!("创建显示器 WGC 捕获项失败: {e}"))
+            let item = unsafe { interop.CreateForMonitor(hmon) }
+                .map_err(|e| format!("创建显示器 WGC 捕获项失败: {e}"))?;
+            Ok(CaptureItemResult {
+                item,
+                using_window: false,
+                active_hwnd: 0,
+                fallback_warning: warning,
+                access_denied,
+            })
         }
-        _ => {
+        CaptureTarget::PrimaryMonitor => {
             let hmon = primary_monitor();
-            unsafe { interop.CreateForMonitor(hmon) }
-                .map_err(|e| format!("创建显示器 WGC 捕获项失败: {e}"))
+            let item = unsafe { interop.CreateForMonitor(hmon) }
+                .map_err(|e| format!("创建显示器 WGC 捕获项失败: {e}"))?;
+            Ok(CaptureItemResult {
+                item,
+                using_window: false,
+                active_hwnd: 0,
+                fallback_warning: None,
+                access_denied: false,
+            })
         }
     }
 }
 
 fn primary_monitor() -> HMONITOR {
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
+
+fn primary_screen_size() -> (u32, u32) {
+    let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if w >= 320 && h >= 240 {
+        (w as u32, h as u32)
+    } else {
+        (1920, 1080)
+    }
 }

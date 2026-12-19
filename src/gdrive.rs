@@ -468,11 +468,12 @@ fn prune_cloud_if_needed(
         if favorites.contains(&name.to_ascii_lowercase()) {
             continue;
         }
+        // Move to Google Drive Trash (recoverable for 30 days) instead of permanent DELETE!
         let del_url = format!("{DRIVE_FILES_URL}/{id}");
-        if ureq::delete(&del_url)
+        if ureq::request("PATCH", &del_url)
             .set("Authorization", &format!("Bearer {access_token}"))
             .timeout(Duration::from_secs(20))
-            .call()
+            .send_json(serde_json::json!({ "trashed": true }))
             .is_ok()
         {
             projected = projected.saturating_sub(size);
@@ -843,10 +844,10 @@ pub fn delete_cloud_video(
 ) -> Result<(), String> {
     let tok = ensure_valid_token(client_id, client_secret)?;
     let url = format!("{DRIVE_FILES_URL}/{file_id}");
-    ureq::delete(&url)
+    ureq::request("PATCH", &url)
         .set("Authorization", &format!("Bearer {}", tok.access_token))
         .timeout(Duration::from_secs(25))
-        .call()
-        .map_err(|e| format!("删除云盘视频失败: {e}"))?;
+        .send_json(serde_json::json!({ "trashed": true }))
+        .map_err(|e| format!("移入云盘回收站失败: {e}"))?;
     Ok(())
 }

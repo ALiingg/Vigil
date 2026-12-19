@@ -131,11 +131,27 @@ pub struct AppConfig {
     pub auto_cloud_delete_local: bool,
     pub bookmark_hotkey: String,
     pub bookmark_sound: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub ignored_update_version: String,
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String,
+    #[serde(default)]
+    pub update_github_token: String,
     pub game_watchlist: Vec<String>,
 }
 
 fn default_theme_preset() -> String {
     "insights".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_update_repo() -> String {
+    "ALiingg/Vigil".to_string()
 }
 
 impl Default for AppConfig {
@@ -177,7 +193,7 @@ impl Default for AppConfig {
             gdrive_client_id: String::new(),
             gdrive_client_secret: String::new(),
             gdrive_folder_name: "Vigil Clips".to_string(),
-            gdrive_max_storage_gb: 10.0,
+            gdrive_max_storage_gb: 0.0,
             gdrive_download_limit_mbps: 0.0,
             share_server_url: String::new(),
             share_server_token: String::new(),
@@ -186,6 +202,10 @@ impl Default for AppConfig {
             auto_cloud_delete_local: true,
             bookmark_hotkey: "F8".to_string(),
             bookmark_sound: true,
+            auto_check_updates: true,
+            ignored_update_version: String::new(),
+            update_repo: default_update_repo(),
+            update_github_token: String::new(),
             game_watchlist: vec![
                 "EscapeFromTarkov.exe".to_string(),
                 "RainbowSix.exe".to_string(),

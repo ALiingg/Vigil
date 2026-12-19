@@ -194,7 +194,7 @@ pub fn scan_recordings(dir: &str, max_storage_gb: f64) -> (Vec<RecordingItem>, S
 /// Filename conventions:
 /// - Raw recording: `20261210_213000_cs2_h264.mp4`
 /// - Trimmed clip:  `clip_010.0s-025.0s_20261210_213000_cs2_h264.mp4` (or `..._2.mp4`)
-fn parse_filename_meta(
+pub fn parse_filename_meta(
     filename: &str,
 ) -> (String, String, bool, Option<String>, Option<String>) {
     let ext = if filename.ends_with(".mkv") {

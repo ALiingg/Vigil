@@ -1,8 +1,8 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{Local, TimeZone};
+use chrono::{Local, NaiveDateTime, TimeZone, Utc};
 use gpui_kit::base::animation::{EffectTransition, ease_out_cubic};
 use gpui_kit::base::{StyledExt, spring};
 use gpui_kit::component::{
@@ -31,6 +31,7 @@ use crate::match_detector::SupportedGameInfo;
 use crate::picker;
 use crate::r6_rec::{self, HighlightMark};
 use crate::storage::{self, RecordingItem};
+use crate::updater;
 use crate::uploader;
 use crate::watcher::WindowProcess;
 
@@ -50,6 +51,7 @@ enum SettingsSection {
     Automation,
     Storage,
     Share,
+    About,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,41 @@ enum ClipsScope {
     SubClips,
     Favorites,
     Cloud,
+}
+
+enum LibraryEntry<'a> {
+    Local {
+        rec: &'a RecordingItem,
+        in_cloud: bool,
+    },
+    CloudOnly {
+        cv: &'a CloudVideoItem,
+        game_name: String,
+        codec: String,
+        clip_range_label: Option<String>,
+        sort_unix: i64,
+    },
+}
+
+impl<'a> LibraryEntry<'a> {
+    fn size_bytes(&self) -> u64 {
+        match self {
+            Self::Local { rec, .. } => rec.size_bytes,
+            Self::CloudOnly { cv, .. } => cv.size_bytes,
+        }
+    }
+
+    fn sort_unix(&self) -> i64 {
+        match self {
+            Self::Local { rec, .. } => rec.modified_unix,
+            Self::CloudOnly { sort_unix, .. } => *sort_unix,
+        }
+    }
+}
+
+enum InspectedItem<'a> {
+    Local(&'a RecordingItem),
+    Cloud(&'a CloudVideoItem),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -365,6 +402,10 @@ pub struct ClipLiteApp {
     live_fps: f64,
     sample_tick: u32,
     notice: SharedString,
+    toast_msg: Option<(SharedString, bool, u64)>,
+    toast_gen: u64,
+    settings_save_badge: Option<(SharedString, bool, u64)>,
+    settings_save_gen: u64,
     pending_delete_path: Option<String>,
 
     input_search: Entity<InputState>,
@@ -419,10 +460,24 @@ pub struct ClipLiteApp {
     batch_offload_total: usize,
     batch_offload_freed_bytes: u64,
     batch_offload_current_name: String,
+    update_checking: bool,
+    update_available: Option<updater::ReleaseInfo>,
+    update_banner_dismissed: bool,
+    update_show_notes: bool,
+    update_status_text: String,
+    update_last_checked_at: i64,
+    update_error: Option<String>,
+    update_downloading: bool,
+    update_dl_bytes: Arc<std::sync::atomic::AtomicU64>,
+    update_dl_total: Arc<std::sync::atomic::AtomicU64>,
+    update_dl_cancel: Arc<std::sync::atomic::AtomicBool>,
+    update_dl_started_at: Option<Instant>,
     input_trim_start: Entity<InputState>,
     input_trim_end: Entity<InputState>,
     input_share_url: Entity<InputState>,
     input_share_token: Entity<InputState>,
+    input_update_repo: Entity<InputState>,
+    input_update_token: Entity<InputState>,
     input_accent_hex: Entity<InputState>,
     input_gdrive_client_id: Entity<InputState>,
     input_gdrive_client_secret: Entity<InputState>,
@@ -504,6 +559,16 @@ impl ClipLiteApp {
             s.set_value(draft.share_server_token.clone(), window, cx);
             s
         });
+        let input_update_repo = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("ALiingg/Vigil");
+            s.set_value(draft.update_repo.clone(), window, cx);
+            s
+        });
+        let input_update_token = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("公开仓库留空；私有仓库填只读 GitHub PAT");
+            s.set_value(draft.update_github_token.clone(), window, cx);
+            s
+        });
         let input_accent_hex = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("#7C5CFF（留空跟随主题）");
             s.set_value(draft.accent_hex.clone(), window, cx);
@@ -526,7 +591,7 @@ impl ClipLiteApp {
             s
         });
         let input_gdrive_max_gb = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("10");
+            let mut s = InputState::new(window, cx).placeholder("0 (不限)");
             s.set_value(format!("{:.0}", draft.gdrive_max_storage_gb), window, cx);
             s
         });
@@ -771,6 +836,10 @@ impl ClipLiteApp {
             live_fps: 0.0,
             sample_tick: 0,
             notice: "就绪".into(),
+            toast_msg: None,
+            toast_gen: 0,
+            settings_save_badge: None,
+            settings_save_gen: 0,
             pending_delete_path: None,
             input_search,
             input_new_game,
@@ -822,10 +891,24 @@ impl ClipLiteApp {
             batch_offload_total: 0,
             batch_offload_freed_bytes: 0,
             batch_offload_current_name: String::new(),
+            update_checking: false,
+            update_available: None,
+            update_banner_dismissed: false,
+            update_show_notes: false,
+            update_status_text: format!("当前版本 v{}", updater::CURRENT_VERSION),
+            update_last_checked_at: 0,
+            update_error: None,
+            update_downloading: false,
+            update_dl_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            update_dl_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            update_dl_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            update_dl_started_at: None,
             input_trim_start,
             input_trim_end,
             input_share_url,
             input_share_token,
+            input_update_repo,
+            input_update_token,
             input_accent_hex,
             input_gdrive_client_id,
             input_gdrive_client_secret,
@@ -845,9 +928,458 @@ impl ClipLiteApp {
             _mic_vol_sub,
         };
 
+        let (cached_ts, cached_rel) = updater::load_cached_state(&app.draft.update_repo);
+        app.update_last_checked_at = cached_ts;
+        if let Some(rel) = cached_rel {
+            let ignored = rel.version == app.draft.ignored_update_version;
+            app.update_status_text = format!("发现新版本 v{}", rel.version);
+            app.update_banner_dismissed = ignored;
+            app.update_available = Some(rel);
+        }
+
+        let open_update_from_tray =
+            std::env::var("VIGIL_CHECK_UPDATE").ok().as_deref() == Some("1");
+        if open_update_from_tray {
+            app.tab = NavTab::Settings;
+            app.settings_section = SettingsSection::About;
+            app.update_banner_dismissed = false;
+            app.check_for_updates(true, window, cx);
+        } else if app.draft.auto_check_updates {
+            app.check_for_updates(false, window, cx);
+        }
+
         app.start_poller(window, cx);
         app.ensure_thumbnails_loaded(window, cx);
+        if app.cloud_backend_ready() {
+            app.refresh_cloud_videos(window, cx);
+        }
         app
+    }
+
+    fn check_for_updates(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error = None;
+        if manual {
+            self.update_status_text = "正在检查 GitHub 最新版本...".to_string();
+            self.notice = "正在检查更新...".into();
+        }
+        cx.notify();
+
+        let repo = self.input_update_repo.read(cx).value().trim().to_string();
+        let repo = if repo.is_empty() {
+            self.draft.update_repo.clone()
+        } else {
+            repo
+        };
+        let token = self.input_update_token.read(cx).value().trim().to_string();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { updater::check_for_updates(manual, &repo, &token) })
+                .await;
+            let _ = this.update_in(cx, |this, _win, cx| {
+                this.update_checking = false;
+                match res {
+                    Ok(updater::UpdateCheckResult::Available {
+                        checked_at,
+                        release,
+                    }) => {
+                        let ver = release.version.clone();
+                        let ignored = !manual && ver == this.draft.ignored_update_version;
+                        this.update_last_checked_at = checked_at;
+                        this.update_available = Some(release);
+                        this.update_banner_dismissed = ignored;
+                        this.update_error = None;
+                        this.update_status_text = format!("发现新版本 v{ver}");
+                        if manual {
+                            this.notice = format!("发现新版本 v{ver}").into();
+                        }
+                    }
+                    Ok(updater::UpdateCheckResult::UpToDate { checked_at, .. }) => {
+                        this.update_last_checked_at = checked_at;
+                        this.update_available = None;
+                        this.update_banner_dismissed = false;
+                        this.update_error = None;
+                        this.update_status_text =
+                            format!("已是最新版本 v{}", updater::CURRENT_VERSION);
+                        if manual {
+                            this.notice =
+                                format!("当前已是最新版本 v{}", updater::CURRENT_VERSION).into();
+                        }
+                    }
+                    Err(e) => {
+                        this.update_error = Some(e.clone());
+                        this.update_status_text = "检查失败".to_string();
+                        if manual {
+                            this.notice = format!("检查更新失败：{e}").into();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_update_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(release) = self.update_available.clone() else {
+            return;
+        };
+        if self.snap.recording {
+            self.notice = "正在录制中，请先停止录制后再执行更新".into();
+            cx.notify();
+            return;
+        }
+        if release.download_url.is_none() {
+            if let Err(e) = updater::open_url_in_browser(&release.html_url) {
+                self.notice = e.into();
+            } else {
+                self.notice = "已在浏览器打开 Release 发布页".into();
+            }
+            cx.notify();
+            return;
+        }
+
+        self.update_downloading = true;
+        self.update_error = None;
+        self.update_dl_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.update_dl_total
+            .store(release.asset_size, std::sync::atomic::Ordering::Relaxed);
+        self.update_dl_cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.update_dl_started_at = Some(Instant::now());
+        self.notice = format!("正在下载 v{} 安装包...", release.version).into();
+        cx.notify();
+
+        let dl_bytes = self.update_dl_bytes.clone();
+        let dl_total = self.update_dl_total.clone();
+        let dl_cancel = self.update_dl_cancel.clone();
+
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let keep_going = this
+                .update_in(cx, |this, _win, cx| {
+                    if !this.update_downloading {
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+
+        let token = self.input_update_token.read(cx).value().trim().to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let ver = release.version.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    updater::download_installer(&release, &token, &dl_bytes, &dl_total, &dl_cancel)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _win, cx| {
+                this.update_downloading = false;
+                this.update_dl_started_at = None;
+                match res {
+                    Ok(path) => {
+                        if this.snap.recording {
+                            this.notice =
+                                "安装包已下载完成，当前正在录制，停止录制后再点击「立即更新」即可安装"
+                                    .into();
+                        } else {
+                            match updater::launch_installer(&path) {
+                                Ok(()) => {
+                                    this.update_error = None;
+                                    this.notice = format!(
+                                        "正在启动 v{ver} 更新程序，Vigil 将自动重启完成升级..."
+                                    )
+                                    .into();
+                                }
+                                Err(e) => {
+                                    this.update_error = Some(e.clone());
+                                    this.notice = e.into();
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if e == "已取消下载" {
+                            this.notice = "已取消更新下载".into();
+                        } else {
+                            this.update_error = Some(e.clone());
+                            this.notice = format!("更新下载失败：{e}").into();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ignore_available_update(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.update_available.clone() else {
+            return;
+        };
+        let ver = rel.version;
+        self.draft.ignored_update_version = ver.clone();
+        self.update_banner_dismissed = true;
+        let mut persisted = self.snap.config.clone();
+        persisted.ignored_update_version = ver.clone();
+        if self.engine.update_config(persisted).is_ok() {
+            self.snap.config.ignored_update_version = ver.clone();
+        }
+        self.notice = format!("已忽略 v{ver} 的更新提示").into();
+        cx.notify();
+    }
+
+    fn clear_ignored_update(&mut self, cx: &mut Context<Self>) {
+        self.draft.ignored_update_version.clear();
+        let mut persisted = self.snap.config.clone();
+        persisted.ignored_update_version.clear();
+        if self.engine.update_config(persisted).is_ok() {
+            self.snap.config.ignored_update_version.clear();
+        }
+        if self.update_available.is_some() {
+            self.update_banner_dismissed = false;
+        }
+        self.notice = "已恢复版本更新提示".into();
+        cx.notify();
+    }
+
+    fn render_update_banner(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let rel = self.update_available.as_ref()?;
+        if self.update_banner_dismissed {
+            return None;
+        }
+        let ver = rel.version.clone();
+        let html_url = rel.html_url.clone();
+        let notes = updater::summarize_release_notes(&rel.body, 5);
+        let first_note = notes.first().cloned().unwrap_or_else(|| {
+            if !rel.name.trim().is_empty() {
+                rel.name.clone()
+            } else {
+                "包含最新功能优化与问题修复".to_string()
+            }
+        });
+
+        let dl_done = self
+            .update_dl_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let dl_total = self
+            .update_dl_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(rel.asset_size);
+        let dl_pct: f32 = if dl_total > 0 {
+            ((dl_done as f64 / dl_total as f64) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let speed_str = self
+            .update_dl_started_at
+            .map(|t| {
+                let secs = t.elapsed().as_secs_f64().max(0.2);
+                format!("{}/s", storage::format_bytes((dl_done as f64 / secs) as u64))
+            })
+            .unwrap_or_default();
+
+        let banner = div()
+            .w_full()
+            .px_4()
+            .py_2()
+            .bg(p.accent_soft)
+            .border_b_1()
+            .border_color(p.accent)
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(p.accent)
+                                    .text_size(px(10.))
+                                    .font_semibold()
+                                    .text_color(rgb(0xffffff))
+                                    .child(format!("NEW v{ver}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(p.text_primary)
+                                    .child(format!(
+                                        "发现新版本 v{ver}（当前 v{}）",
+                                        updater::CURRENT_VERSION
+                                    )),
+                            )
+                            .when(!self.update_downloading, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .truncate()
+                                        .child(format!("· {first_note}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .when(!self.update_downloading, |el| {
+                                el.when(!notes.is_empty(), |el| {
+                                    el.child(
+                                        Button::new("upd-banner-notes")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if self.update_show_notes {
+                                                "收起日志"
+                                            } else {
+                                                "更新日志"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_show_notes = !this.update_show_notes;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("upd-banner-web")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::ExternalLink)
+                                        .label("发布页")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) = updater::open_url_in_browser(&html_url)
+                                            {
+                                                this.notice = e.into();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("upd-banner-install")
+                                        .primary()
+                                        .xsmall()
+                                        .label("立即更新")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_update_download(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("upd-banner-ignore")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("忽略此版本")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ignore_available_update(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("upd-banner-later")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("稍后")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_banner_dismissed = true;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(self.update_downloading, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(format!(
+                                            "{} / {} ({:.0}%) · {}",
+                                            storage::format_bytes(dl_done),
+                                            storage::format_bytes(dl_total),
+                                            dl_pct,
+                                            speed_str
+                                        )),
+                                )
+                                .child(
+                                    Button::new("upd-banner-cancel")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_dl_cancel.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                            this.notice = "正在取消下载...".into();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when(self.update_downloading, |el| {
+                el.child(Progress::new("upd-banner-progress").value(dl_pct))
+            })
+            .when_some(self.update_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.danger)
+                        .child(format!("更新提示：{err}")),
+                )
+            })
+            .when(self.update_show_notes && !notes.is_empty(), |el| {
+                el.child(
+                    div()
+                        .mt_1()
+                        .p_2p5()
+                        .rounded(px(6.))
+                        .bg(p.card_bg)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(notes.into_iter().map(|line| {
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(line)
+                        })),
+                )
+            });
+
+        Some(banner)
     }
 
     /// Lazily decode 16:9 cover thumbnails (and read cached kill badge counts) in background
@@ -955,6 +1487,8 @@ impl ClipLiteApp {
             || snap.storage.file_count != self.snap.storage.file_count
             || snap.storage.total_bytes != self.snap.storage.total_bytes
             || snap.match_state != self.snap.match_state
+            || snap.active_capture_mode != self.snap.active_capture_mode
+            || snap.capture_warning != self.snap.capture_warning
             || snap.last_error != self.snap.last_error;
 
         if snap.recording {
@@ -992,6 +1526,8 @@ impl ClipLiteApp {
 
         if !snap.last_error.is_empty() && snap.last_error != self.snap.last_error {
             self.notice = format!("错误：{}", snap.last_error).into();
+        } else if !snap.capture_warning.is_empty() && snap.capture_warning != self.snap.capture_warning {
+            self.notice = format!("捕获降级提示：{}", snap.capture_warning).into();
         }
 
         self.snap = snap;
@@ -1059,7 +1595,66 @@ impl ClipLiteApp {
         cx.notify();
     }
 
+    fn show_toast(
+        &mut self,
+        msg: impl Into<SharedString>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let msg: SharedString = msg.into();
+        self.notice = msg.clone();
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let gen_id = self.toast_gen;
+        self.toast_msg = Some((msg, is_error, gen_id));
+        cx.notify();
+
+        let hold_ms = if is_error { 5500 } else { 3000 };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(hold_ms))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_gen == gen_id {
+                    this.toast_msg = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_settings_save_badge(
+        &mut self,
+        msg: impl Into<SharedString>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let msg: SharedString = msg.into();
+        self.settings_save_gen = self.settings_save_gen.wrapping_add(1);
+        let gen_id = self.settings_save_gen;
+        self.settings_save_badge = Some((msg, is_error, gen_id));
+        cx.notify();
+
+        let hold_ms = if is_error { 5500 } else { 3200 };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(hold_ms))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.settings_save_gen == gen_id {
+                    this.settings_save_badge = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn save_settings(&mut self, cx: &mut Context<Self>) {
+        self.save_settings_inner(true, cx);
+    }
+
+    fn save_settings_inner(&mut self, show_feedback: bool, cx: &mut Context<Self>) {
         let mut cfg = self.draft.clone();
         let out_dir = self.input_output_dir.read(cx).value().to_string();
         if !out_dir.trim().is_empty() {
@@ -1076,6 +1671,13 @@ impl ClipLiteApp {
         }
         cfg.share_server_url = self.input_share_url.read(cx).value().trim().to_string();
         cfg.share_server_token = self.input_share_token.read(cx).value().trim().to_string();
+        let upd_repo = self.input_update_repo.read(cx).value().trim().to_string();
+        cfg.update_repo = if upd_repo.is_empty() {
+            updater::DEFAULT_GITHUB_REPO.to_string()
+        } else {
+            upd_repo
+        };
+        cfg.update_github_token = self.input_update_token.read(cx).value().trim().to_string();
         let raw_hex = self.input_accent_hex.read(cx).value().trim().to_string();
         if raw_hex.is_empty() || parse_hex_rgb(&raw_hex).is_some() {
             cfg.accent_hex = if raw_hex.is_empty() {
@@ -1104,7 +1706,10 @@ impl ClipLiteApp {
         } else {
             gfolder
         };
-        if let Ok(ggb) = self.input_gdrive_max_gb.read(cx).value().trim().parse::<f64>() {
+        let ggb_raw = self.input_gdrive_max_gb.read(cx).value().trim().to_string();
+        if ggb_raw.is_empty() {
+            cfg.gdrive_max_storage_gb = 0.0;
+        } else if let Ok(ggb) = ggb_raw.parse::<f64>() {
             cfg.gdrive_max_storage_gb = ggb.max(0.0);
         }
         if let Ok(dl) = self
@@ -1141,17 +1746,25 @@ impl ClipLiteApp {
                 self.snap = self.engine.snapshot();
                 self.draft = self.snap.config.clone();
                 self.recordings = self.engine.recordings();
-                self.notice = if let Some(msg) = detect_msg {
+                let msg: SharedString = if let Some(msg) = detect_msg {
                     format!("设置已保存 · {msg}").into()
                 } else {
                     "设置已保存".into()
                 };
+                if show_feedback {
+                    self.show_settings_save_badge("已保存", false, cx);
+                    self.show_toast(msg, false, cx);
+                } else {
+                    self.notice = msg;
+                    cx.notify();
+                }
             }
             Err(e) => {
-                self.notice = format!("保存失败：{e}").into();
+                let err_msg: SharedString = format!("保存失败：{e}").into();
+                self.show_settings_save_badge("保存失败", true, cx);
+                self.show_toast(err_msg, true, cx);
             }
         }
-        cx.notify();
     }
 
     fn select_clip_for_trim(&mut self, item: RecordingItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -1466,6 +2079,8 @@ impl ClipLiteApp {
             &self.input_trim_end,
             &self.input_share_url,
             &self.input_share_token,
+            &self.input_update_repo,
+            &self.input_update_token,
             &self.input_accent_hex,
             &self.input_gdrive_client_id,
             &self.input_gdrive_client_secret,
@@ -1929,7 +2544,7 @@ impl ClipLiteApp {
         if self.share_testing {
             return;
         }
-        self.save_settings(cx);
+        self.save_settings_inner(false, cx);
         let url = self.snap.config.share_server_url.clone();
         let tok = self.snap.config.share_server_token.clone();
         self.share_testing = true;
@@ -2124,7 +2739,7 @@ impl ClipLiteApp {
             return;
         }
         // Persist latest Client ID / Secret / Folder before launching browser OAuth
-        self.save_settings(cx);
+        self.save_settings_inner(false, cx);
         let cid = self.snap.config.gdrive_client_id.clone();
         let csec = self.snap.config.gdrive_client_secret.clone();
         let folder = self.snap.config.gdrive_folder_name.clone();
@@ -2313,7 +2928,7 @@ impl ClipLiteApp {
                         )
                     })
                     .await;
-                let _ = this.update_in(cx, |this, _win, cx| {
+                let _ = this.update_in(cx, |this, win, cx| {
                     this.uploading = false;
                     this.uploading_path = None;
                     this.upload_started_at = None;
@@ -2327,21 +2942,24 @@ impl ClipLiteApp {
                             let _ = uploader::copy_text_to_clipboard(&info.share_url);
                             this.last_share_url = Some(info.share_url.clone());
                             let extra = if info.pruned_count > 0 {
-                                format!("（已自动清理 {} 个未收藏云端旧文件）", info.pruned_count)
+                                format!("（另有 {} 个超配额云端旧文件已移入回收站）", info.pruned_count)
                             } else {
                                 String::new()
                             };
-                            this.notice = format!(
-                                "已上传至 Google Drive！公开播放链接已复制{extra}：{}",
-                                info.share_url
-                            )
-                            .into();
+                            this.show_toast(
+                                format!(
+                                    "已上传至 Google Drive！公开播放链接已复制{extra}：{}",
+                                    info.share_url
+                                ),
+                                false,
+                                cx,
+                            );
+                            this.refresh_cloud_videos(win, cx);
                         }
                         Err(e) => {
-                            this.notice = format!("Google Drive 上传失败：{e}").into();
+                            this.show_toast(format!("Google Drive 上传失败：{e}"), true, cx);
                         }
                     }
-                    cx.notify();
                 });
             })
             .detach();
@@ -2383,7 +3001,7 @@ impl ClipLiteApp {
                 })
                 .await;
 
-            let _ = this.update_in(cx, |this, _win, cx| {
+            let _ = this.update_in(cx, |this, win, cx| {
                 this.uploading = false;
                 this.uploading_path = None;
                 this.upload_started_at = None;
@@ -2396,13 +3014,13 @@ impl ClipLiteApp {
                         }
                         let _ = uploader::copy_text_to_clipboard(&info.url);
                         this.last_share_url = Some(info.url.clone());
-                        this.notice = format!("上传成功！分享链接已复制：{}", info.url).into();
+                        this.show_toast(format!("上传成功！分享链接已复制：{}", info.url), false, cx);
+                        this.refresh_cloud_videos(win, cx);
                     }
                     Err(e) => {
-                        this.notice = format!("上传失败：{e}").into();
+                        this.show_toast(format!("上传失败：{e}"), true, cx);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -2441,19 +3059,17 @@ impl ClipLiteApp {
 
     fn start_batch_upload_and_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.uploading || self.batch_offloading {
-            self.notice = "当前有上传任务正在进行，请稍候".into();
-            cx.notify();
+            self.show_toast("当前有上传任务正在进行，请稍候", true, cx);
             return;
         }
         self.pending_batch_offload = false;
-        self.save_settings(cx);
+        self.save_settings_inner(false, cx);
 
         let cfg = self.snap.config.clone();
         match cfg.share_provider {
             ShareProvider::GoogleDrive => {
                 if !gdrive::is_connected() {
-                    self.notice = "请先在「设置 → 在线分享」连接你的 Google 账号".into();
-                    cx.notify();
+                    self.show_toast("请先在「设置 → 在线分享」连接你的 Google 账号", true, cx);
                     return;
                 }
             }
@@ -2461,9 +3077,11 @@ impl ClipLiteApp {
                 if cfg.share_server_url.trim().is_empty()
                     || cfg.share_server_token.trim().is_empty()
                 {
-                    self.notice =
-                        "请先填写自建 Vigil Share 服务器地址与个人 API Token".into();
-                    cx.notify();
+                    self.show_toast(
+                        "请先填写自建 Vigil Share 服务器地址与个人 API Token",
+                        true,
+                        cx,
+                    );
                     return;
                 }
             }
@@ -2475,13 +3093,30 @@ impl ClipLiteApp {
 
         let items = self.eligible_batch_offload_items();
         if items.is_empty() {
-            self.notice = "本地没有可上传并删除的未收藏视频".into();
-            cx.notify();
+            self.show_toast("本地没有可上传并删除的未收藏视频", true, cx);
             return;
         }
 
         let total_count = items.len();
         let total_bytes_all: u64 = items.iter().map(|r| r.size_bytes).sum();
+
+        // Safety guard: block batch offload if total upload exceeds Google Drive cloud quota,
+        // otherwise per-file quota pruning would trash newly uploaded videos while deleting local copies.
+        if cfg.share_provider == ShareProvider::GoogleDrive && cfg.gdrive_max_storage_gb > 0.0 {
+            let max_bytes = (cfg.gdrive_max_storage_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+            if total_bytes_all > max_bytes {
+                self.show_toast(
+                    format!(
+                        "已拦截：待上传共 {}，超过 Google Drive 云端上限 {:.0} GB！继续会把刚上传的视频触发配额清理并删除本地文件，请先将上限改为 0（不限制）或调大后再试",
+                        storage::format_bytes(total_bytes_all),
+                        cfg.gdrive_max_storage_gb
+                    ),
+                    true,
+                    cx,
+                );
+                return;
+            }
+        }
         self.uploading = true;
         self.batch_offloading = true;
         self.batch_offload_cancel
@@ -2509,6 +3144,7 @@ impl ClipLiteApp {
         cx.spawn_in(window, async move |this, cx| {
             let mut deleted_count: usize = 0;
             let mut uploaded_only_count: usize = 0;
+            let mut pruned_cloud_count: usize = 0;
             let mut freed_bytes: u64 = 0;
             let mut stopped_by_user = false;
             let mut failed_info: Option<(String, String)> = None;
@@ -2568,7 +3204,7 @@ impl ClipLiteApp {
                                     &favorites,
                                     Some(counter_bg),
                                 )
-                                .map(|_| ())
+                                .map(|info| info.pruned_count)
                             }
                             ShareProvider::CustomServer => {
                                 uploader::upload_clip_to_server_with_progress(
@@ -2577,14 +3213,15 @@ impl ClipLiteApp {
                                     &path_bg,
                                     Some(counter_bg),
                                 )
-                                .map(|_| ())
+                                .map(|_| 0usize)
                             }
                         }
                     })
                     .await;
 
                 match upload_res {
-                    Ok(()) => {
+                    Ok(pruned) => {
+                        pruned_cloud_count = pruned_cloud_count.saturating_add(pruned);
                         storage::mark_uploaded(&item.filename);
 
                         // Close preview player handle if this exact file is currently open
@@ -2646,7 +3283,7 @@ impl ClipLiteApp {
                     (eng_end.recordings(), eng_end.snapshot())
                 })
                 .await;
-            let _ = this.update_in(cx, |this, _win, cx| {
+            let _ = this.update_in(cx, |this, win, cx| {
                 this.uploading = false;
                 this.batch_offloading = false;
                 this.uploading_path = None;
@@ -2654,6 +3291,9 @@ impl ClipLiteApp {
                 this.batch_offload_current_name.clear();
                 this.recordings = final_recs;
                 this.snap = final_snap;
+                if this.cloud_backend_ready() {
+                    this.refresh_cloud_videos(win, cx);
+                }
 
                 let freed_str = storage::format_bytes(freed_bytes);
                 let lock_note = if uploaded_only_count > 0 {
@@ -2661,24 +3301,37 @@ impl ClipLiteApp {
                 } else {
                     String::new()
                 };
+                let prune_note = if pruned_cloud_count > 0 {
+                    format!("，另有 {pruned_cloud_count} 个超配额云端旧文件已移入回收站")
+                } else {
+                    String::new()
+                };
 
                 if let Some((fname, err)) = failed_info {
-                    this.notice = format!(
-                        "在「{fname}」上传失败：{err}（已上传并删除 {deleted_count}/{total_count} 个，释放 {freed_str}{lock_note}，失败与剩余文件已安全保留）"
-                    )
-                    .into();
+                    this.show_toast(
+                        format!(
+                            "在「{fname}」上传失败：{err}（已上传并删除 {deleted_count}/{total_count} 个，释放 {freed_str}{lock_note}{prune_note}，失败与剩余文件已安全保留）"
+                        ),
+                        true,
+                        cx,
+                    );
                 } else if stopped_by_user {
-                    this.notice = format!(
-                        "已停止一键上传：已完成 {deleted_count}/{total_count} 个（释放 {freed_str}{lock_note}），其余本地文件保持不变"
-                    )
-                    .into();
+                    this.show_toast(
+                        format!(
+                            "已停止一键上传：已完成 {deleted_count}/{total_count} 个（释放 {freed_str}{lock_note}{prune_note}），其余本地文件保持不变"
+                        ),
+                        false,
+                        cx,
+                    );
                 } else {
-                    this.notice = format!(
-                        "一键上传并清理完成：共上传并删除 {deleted_count} 个本地视频，释放 {freed_str}{lock_note}"
-                    )
-                    .into();
+                    this.show_toast(
+                        format!(
+                            "一键上传并清理完成：共上传并删除 {deleted_count} 个本地视频，释放 {freed_str}{lock_note}{prune_note}"
+                        ),
+                        false,
+                        cx,
+                    );
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -4048,6 +4701,459 @@ impl ClipLiteApp {
             .collect()
     }
 
+    fn render_unified_clips_rows(
+        &self,
+        entries: &[LibraryEntry<'_>],
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if entries.is_empty() {
+            return vec![
+                div()
+                    .py_8()
+                    .text_center()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child("暂无匹配的录像文件")
+                    .into_any_element(),
+            ];
+        }
+
+        entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| match entry {
+                LibraryEntry::Local { rec, in_cloud } => {
+                    let p_play = rec.path.clone();
+                    let p_share = rec.path.clone();
+                    let p_upload = rec.path.clone();
+                    let p_reveal = rec.path.clone();
+                    let p_del = rec.path.clone();
+                    let path_sel = rec.path.clone();
+                    let item_trim = (*rec).clone();
+                    let fname = rec.filename.clone();
+                    let row_hover = p.row_hover;
+                    let is_active_rec = self.snap.recording
+                        && self.snap.active_file.eq_ignore_ascii_case(&rec.path);
+                    let in_cloud = *in_cloud;
+
+                    div()
+                        .id(("uclip-row", idx))
+                        .px_3p5()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(row_hover))
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.inspected_clip_path.as_deref() != Some(path_sel.as_str())
+                                || this.inspected_cloud_id.is_some()
+                            {
+                                this.inspected_clip_path = Some(path_sel.clone());
+                                this.inspected_cloud_id = None;
+                                this.inspector_anim_gen =
+                                    this.inspector_anim_gen.wrapping_add(1);
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_medium()
+                                        .text_color(p.text_primary)
+                                        .child(rec.filename.clone()),
+                                )
+                                .when(in_cloud, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.))
+                                            .bg(rgb(0x0284c7))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(rgb(0xffffff))
+                                            .text_size(px(10.))
+                                            .font_semibold()
+                                            .child(Icon::new(IconName::Globe).size(px(10.)))
+                                            .child("云盘"),
+                                    )
+                                })
+                                .when(is_active_rec, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.))
+                                            .bg(p.danger)
+                                            .text_color(rgb(0xffffff))
+                                            .text_xs()
+                                            .font_semibold()
+                                            .child("录制中"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .truncate()
+                                .text_color(p.text_secondary)
+                                .child(rec.game_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.))
+                                .flex()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .bg(p.pill_bg)
+                                        .text_color(p.text_secondary)
+                                        .child(rec.codec.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(80.))
+                                .text_color(p.text_secondary)
+                                .child(storage::format_bytes(rec.size_bytes)),
+                        )
+                        .child(if is_active_rec {
+                            div()
+                                .w(px(286.))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child("停录封装后可播放 / 剪辑"),
+                                )
+                                .child(
+                                    Button::new(("ureveal-clip", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("定位")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Err(e) = storage::reveal_in_explorer(&p_reveal) {
+                                                this.notice = e.into();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(286.))
+                                .flex()
+                                .justify_end()
+                                .gap_1()
+                                .child(
+                                    Button::new(("uplay-clip", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("播放")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Err(e) =
+                                                storage::open_with_default_player(&p_play)
+                                            {
+                                                this.notice = e.into();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("utrim-clip", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("剪辑")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.select_clip_for_trim(
+                                                item_trim.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("uupload-clip", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("上传链接")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.upload_clip_link(p_upload.clone(), window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("ushare-clip", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("复制文件")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.share_file(&p_share, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("ureveal-clip", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("定位")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Err(e) = storage::reveal_in_explorer(&p_reveal) {
+                                                this.notice = e.into();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child({
+                                    let is_confirming = self
+                                        .pending_delete_path
+                                        .as_deref()
+                                        .map(|p| p.eq_ignore_ascii_case(&p_del))
+                                        .unwrap_or(false);
+                                    Button::new(("udel-clip", idx))
+                                        .map(|b| if is_confirming { b.danger() } else { b.ghost() })
+                                        .xsmall()
+                                        .label(if is_confirming { "确认删除?" } else { "删除" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.snap.recording
+                                                && this
+                                                    .snap
+                                                    .active_file
+                                                    .eq_ignore_ascii_case(&p_del)
+                                            {
+                                                this.pending_delete_path = None;
+                                                this.notice = "无法删除正在录制中的文件".into();
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let confirmed = this
+                                                .pending_delete_path
+                                                .as_deref()
+                                                .map(|p| p.eq_ignore_ascii_case(&p_del))
+                                                .unwrap_or(false);
+                                            if !confirmed {
+                                                this.pending_delete_path = Some(p_del.clone());
+                                                this.notice = format!(
+                                                    "再次点击「确认删除?」以删除 {fname}"
+                                                )
+                                                .into();
+                                                cx.notify();
+                                                return;
+                                            }
+                                            this.pending_delete_path = None;
+                                            let deleting_selected = this
+                                                .selected_clip
+                                                .as_ref()
+                                                .map(|s| s.path == p_del)
+                                                .unwrap_or(false);
+                                            if deleting_selected {
+                                                this.preview_gen =
+                                                    this.preview_gen.wrapping_add(1);
+                                                this.preview_playing = false;
+                                                this.preview_player = None;
+                                            }
+                                            match storage::delete_recording(&p_del) {
+                                                Ok(()) => {
+                                                    if deleting_selected {
+                                                        this.selected_clip = None;
+                                                        this.preview_image = None;
+                                                        this.clip_marks.clear();
+                                                        this.clip_waveform.clear();
+                                                        this.waveform_loading = false;
+                                                        this.stitch_segments.clear();
+                                                        this.last_share_url = None;
+                                                    }
+                                                    this.engine.refresh_recordings();
+                                                    this.recordings = this.engine.recordings();
+                                                    this.snap = this.engine.snapshot();
+                                                    this.notice = format!("已删除 {fname}").into();
+                                                }
+                                                Err(e) => {
+                                                    this.notice = e.into();
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                })
+                                .into_any_element()
+                        })
+                        .into_any_element()
+                }
+                LibraryEntry::CloudOnly {
+                    cv,
+                    game_name,
+                    codec,
+                    ..
+                } => {
+                    let row_hover = p.row_hover;
+                    let id_sel = cv.id.clone();
+                    let cv_trim = (*cv).clone();
+                    let url_open = cv.share_url.clone();
+                    let url_copy = cv.share_url.clone();
+                    let is_dl = self.cloud_downloading_id.as_deref() == Some(cv.id.as_str());
+
+                    div()
+                        .id(("uclip-cloud-row", idx))
+                        .px_3p5()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(row_hover))
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.inspected_cloud_id.as_deref() != Some(id_sel.as_str())
+                                || this.inspected_clip_path.is_some()
+                            {
+                                this.inspected_cloud_id = Some(id_sel.clone());
+                                this.inspected_clip_path = None;
+                                this.inspector_anim_gen =
+                                    this.inspector_anim_gen.wrapping_add(1);
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_medium()
+                                        .text_color(p.text_primary)
+                                        .child(cv.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .bg(rgb(0x0284c7))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_color(rgb(0xffffff))
+                                        .text_size(px(10.))
+                                        .font_semibold()
+                                        .child(Icon::new(IconName::Globe).size(px(10.)))
+                                        .child("云盘"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .truncate()
+                                .text_color(p.text_secondary)
+                                .child(game_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.))
+                                .flex()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.))
+                                        .bg(p.pill_bg)
+                                        .text_color(p.text_secondary)
+                                        .child(codec.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(80.))
+                                .text_color(p.text_secondary)
+                                .child(storage::format_bytes(cv.size_bytes)),
+                        )
+                        .child(
+                            div()
+                                .w(px(286.))
+                                .flex()
+                                .justify_end()
+                                .gap_1()
+                                .child(
+                                    Button::new(("uc-trim", idx))
+                                        .primary()
+                                        .xsmall()
+                                        .label(if is_dl { "下载中..." } else { "下载剪辑" })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.download_and_trim_cloud_video(
+                                                cv_trim.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("uc-open", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("在线观看")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Err(e) =
+                                                storage::open_with_default_player(&url_open)
+                                            {
+                                                this.notice = e.into();
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("uc-copy", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("复制链接")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = uploader::copy_text_to_clipboard(&url_copy);
+                                            this.show_toast(
+                                                format!("已复制云盘分享链接：{url_copy}"),
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            })
+            .collect()
+    }
+
     fn render_clips(
         &self,
         viewport: Size<Pixels>,
@@ -4059,10 +5165,12 @@ impl ClipLiteApp {
 
         // Map parent original filename (lowercase) -> child trimmed clips
         let mut children_by_parent: HashMap<String, Vec<&RecordingItem>> = HashMap::new();
+        let mut local_names: HashSet<String> = HashSet::with_capacity(self.recordings.len());
         let mut originals_count = 0usize;
         let mut subclips_count = 0usize;
         let mut favorites_count = 0usize;
         for r in &self.recordings {
+            local_names.insert(r.filename.to_ascii_lowercase());
             if r.is_favorite {
                 favorites_count += 1;
             }
@@ -4079,7 +5187,36 @@ impl ClipLiteApp {
             }
         }
 
-        // Collect unique game categories within current scope
+        let cloud_names: HashSet<String> = self
+            .cloud_videos
+            .iter()
+            .map(|cv| cv.name.to_ascii_lowercase())
+            .collect();
+        let uploaded_set = storage::load_uploaded_set();
+
+        // Parse cloud-only videos (those no longer on local disk) so they seamlessly appear
+        // alongside local originals/sub-clips/favorites with a clear "云盘" badge.
+        let mut cloud_only_parsed: Vec<(&CloudVideoItem, String, String, bool, Option<String>, i64)> =
+            Vec::new();
+        for cv in &self.cloud_videos {
+            if local_names.contains(&cv.name.to_ascii_lowercase()) {
+                continue;
+            }
+            let (game_name, codec, is_clip, _, clip_range_label) =
+                storage::parse_filename_meta(&cv.name);
+            let sort_unix = parse_cloud_timestamp_unix(&cv.name, &cv.created_time);
+            if cv.is_favorite {
+                favorites_count += 1;
+            }
+            if is_clip {
+                subclips_count += 1;
+            } else {
+                originals_count += 1;
+            }
+            cloud_only_parsed.push((cv, game_name, codec, is_clip, clip_range_label, sort_unix));
+        }
+
+        // Collect unique game categories within current scope (local + cloud-only)
         let mut game_counts: Vec<(String, usize)> = Vec::new();
         for r in &self.recordings {
             let in_scope = match self.clips_scope {
@@ -4097,6 +5234,22 @@ impl ClipLiteApp {
                 game_counts.push((r.game_name.clone(), 1));
             }
         }
+        for (cv, game_name, _, is_clip, _, _) in &cloud_only_parsed {
+            let in_scope = match self.clips_scope {
+                ClipsScope::Originals => !*is_clip,
+                ClipsScope::SubClips => *is_clip,
+                ClipsScope::Favorites => cv.is_favorite,
+                ClipsScope::Cloud => false,
+            };
+            if !in_scope {
+                continue;
+            }
+            if let Some(entry) = game_counts.iter_mut().find(|(g, _)| g == game_name) {
+                entry.1 += 1;
+            } else {
+                game_counts.push((game_name.clone(), 1));
+            }
+        }
 
         let local_query = self.input_clips_search.read(cx).value().trim().to_ascii_lowercase();
         let active_query = if !local_query.is_empty() {
@@ -4108,66 +5261,122 @@ impl ClipLiteApp {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let uploaded_set = if self.clips_only_uploaded {
-            Some(storage::load_uploaded_set())
-        } else {
-            None
-        };
 
         let mut scope_total: usize = 0;
-        let mut filtered: Vec<&RecordingItem> = self
-            .recordings
-            .iter()
-            .filter(|r| {
-                let match_scope = match self.clips_scope {
-                    ClipsScope::Originals => !r.is_clip,
-                    ClipsScope::SubClips => r.is_clip,
-                    ClipsScope::Favorites => r.is_favorite,
-                    ClipsScope::Cloud => false,
-                };
-                if !match_scope {
-                    return false;
-                }
-                scope_total += 1;
-                let match_game = self
-                    .clips_game_filter
-                    .as_deref()
-                    .map(|g| r.game_name == g)
-                    .unwrap_or(true);
-                let age_secs = now_unix.saturating_sub(r.modified_unix.max(0) as u64);
-                let match_date = match self.clips_date_filter {
-                    DateFilter::All => true,
-                    DateFilter::Today => age_secs <= 24 * 3600,
-                    DateFilter::Last7Days => age_secs <= 7 * 24 * 3600,
-                    DateFilter::Last30Days => age_secs <= 30 * 24 * 3600,
-                };
-                let match_hl = !self.clips_only_highlights
-                    || self.marks_badge_cache.get(&r.path).copied().unwrap_or(0) > 0;
-                let match_up = uploaded_set
-                    .as_ref()
-                    .map(|set| set.contains(&r.filename.to_ascii_lowercase()))
-                    .unwrap_or(true);
-                let match_q = if active_query.is_empty() {
-                    true
+        let mut filtered: Vec<LibraryEntry<'_>> = Vec::new();
+
+        for r in &self.recordings {
+            let match_scope = match self.clips_scope {
+                ClipsScope::Originals => !r.is_clip,
+                ClipsScope::SubClips => r.is_clip,
+                ClipsScope::Favorites => r.is_favorite,
+                ClipsScope::Cloud => false,
+            };
+            if !match_scope {
+                continue;
+            }
+            scope_total += 1;
+            let fname_lc = r.filename.to_ascii_lowercase();
+            let in_cloud = cloud_names.contains(&fname_lc) || uploaded_set.contains(&fname_lc);
+            let match_game = self
+                .clips_game_filter
+                .as_deref()
+                .map(|g| r.game_name == g)
+                .unwrap_or(true);
+            let age_secs = now_unix.saturating_sub(r.modified_unix.max(0) as u64);
+            let match_date = match self.clips_date_filter {
+                DateFilter::All => true,
+                DateFilter::Today => age_secs <= 24 * 3600,
+                DateFilter::Last7Days => age_secs <= 7 * 24 * 3600,
+                DateFilter::Last30Days => age_secs <= 30 * 24 * 3600,
+            };
+            let match_hl = !self.clips_only_highlights
+                || self.marks_badge_cache.get(&r.path).copied().unwrap_or(0) > 0;
+            let match_up = !self.clips_only_uploaded || in_cloud;
+            let match_q = if active_query.is_empty() {
+                true
+            } else {
+                let date_short = format_unix_short(r.modified_unix).to_ascii_lowercase();
+                fname_lc.contains(active_query)
+                    || r.game_name.to_ascii_lowercase().contains(active_query)
+                    || r.codec.to_ascii_lowercase().contains(active_query)
+                    || date_short.contains(active_query)
+                    || (in_cloud && ("云盘".contains(active_query) || "cloud".contains(active_query)))
+            };
+            if match_game && match_date && match_hl && match_up && match_q {
+                filtered.push(LibraryEntry::Local { rec: r, in_cloud });
+            }
+        }
+
+        for (cv, game_name, codec, is_clip, clip_range_label, sort_unix) in cloud_only_parsed {
+            let match_scope = match self.clips_scope {
+                ClipsScope::Originals => !is_clip,
+                ClipsScope::SubClips => is_clip,
+                ClipsScope::Favorites => cv.is_favorite,
+                ClipsScope::Cloud => false,
+            };
+            if !match_scope {
+                continue;
+            }
+            scope_total += 1;
+            let match_game = self
+                .clips_game_filter
+                .as_deref()
+                .map(|g| game_name == g)
+                .unwrap_or(true);
+            let age_secs = now_unix.saturating_sub(sort_unix.max(0) as u64);
+            let match_date = match self.clips_date_filter {
+                DateFilter::All => true,
+                DateFilter::Today => sort_unix > 0 && age_secs <= 24 * 3600,
+                DateFilter::Last7Days => sort_unix > 0 && age_secs <= 7 * 24 * 3600,
+                DateFilter::Last30Days => sort_unix > 0 && age_secs <= 30 * 24 * 3600,
+            };
+            let match_hl = !self.clips_only_highlights;
+            let match_up = true; // Cloud-only items are always in cloud
+            let match_q = if active_query.is_empty() {
+                true
+            } else {
+                let date_short = if sort_unix > 0 {
+                    format_unix_short(sort_unix).to_ascii_lowercase()
                 } else {
-                    let date_short = format_unix_short(r.modified_unix).to_ascii_lowercase();
-                    r.filename.to_ascii_lowercase().contains(active_query)
-                        || r.game_name.to_ascii_lowercase().contains(active_query)
-                        || r.codec.to_ascii_lowercase().contains(active_query)
-                        || date_short.contains(active_query)
+                    cv.created_time.to_ascii_lowercase()
                 };
-                match_game && match_date && match_hl && match_up && match_q
-            })
-            .collect();
+                cv.name.to_ascii_lowercase().contains(active_query)
+                    || game_name.to_ascii_lowercase().contains(active_query)
+                    || codec.to_ascii_lowercase().contains(active_query)
+                    || date_short.contains(active_query)
+                    || "云盘".contains(active_query)
+                    || "cloud".contains(active_query)
+            };
+            if match_game && match_date && match_hl && match_up && match_q {
+                filtered.push(LibraryEntry::CloudOnly {
+                    cv,
+                    game_name,
+                    codec,
+                    clip_range_label,
+                    sort_unix,
+                });
+            }
+        }
 
         match self.clips_sort {
-            ClipSort::Newest => filtered.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix)),
-            ClipSort::Oldest => filtered.sort_by(|a, b| a.modified_unix.cmp(&b.modified_unix)),
-            ClipSort::Largest => filtered.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
+            ClipSort::Newest => filtered.sort_by(|a, b| b.sort_unix().cmp(&a.sort_unix())),
+            ClipSort::Oldest => filtered.sort_by(|a, b| a.sort_unix().cmp(&b.sort_unix())),
+            ClipSort::Largest => filtered.sort_by(|a, b| b.size_bytes().cmp(&a.size_bytes())),
             ClipSort::MostKills => filtered.sort_by(|a, b| {
-                let ka = self.marks_badge_cache.get(&a.path).copied().unwrap_or(0);
-                let kb = self.marks_badge_cache.get(&b.path).copied().unwrap_or(0);
-                kb.cmp(&ka).then_with(|| b.modified_unix.cmp(&a.modified_unix))
+                let ka = match a {
+                    LibraryEntry::Local { rec, .. } => {
+                        self.marks_badge_cache.get(&rec.path).copied().unwrap_or(0)
+                    }
+                    LibraryEntry::CloudOnly { .. } => 0,
+                };
+                let kb = match b {
+                    LibraryEntry::Local { rec, .. } => {
+                        self.marks_badge_cache.get(&rec.path).copied().unwrap_or(0)
+                    }
+                    LibraryEntry::CloudOnly { .. } => 0,
+                };
+                kb.cmp(&ka).then_with(|| b.sort_unix().cmp(&a.sort_unix()))
             }),
         }
 
@@ -4178,17 +5387,42 @@ impl ClipLiteApp {
             || self.clips_sort != ClipSort::Newest
             || !local_query.is_empty();
 
-        // Pick inspected clip for right-side Arke preview inspector (allow inspecting a child clip too)
-        let inspected: Option<&RecordingItem> = self
-            .inspected_clip_path
-            .as_deref()
-            .and_then(|path| self.recordings.iter().find(|r| r.path == path))
-            .filter(|r| {
-                // Keep inspected clip if it's in filtered OR is a child of a filtered original
-                filtered.iter().any(|f| f.path == r.path)
-                    || (r.is_clip && self.clips_scope == ClipsScope::Originals)
-            })
-            .or_else(|| filtered.first().copied());
+        // Pick inspected item for right-side Arke preview inspector (local clip, child clip, or cloud-only video)
+        let inspected: Option<InspectedItem<'_>> = if let Some(cid) =
+            self.inspected_cloud_id.as_deref()
+        {
+            filtered
+                .iter()
+                .find_map(|e| match e {
+                    LibraryEntry::CloudOnly { cv, .. } if cv.id == cid => {
+                        Some(InspectedItem::Cloud(*cv))
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    filtered.first().map(|e| match e {
+                        LibraryEntry::Local { rec, .. } => InspectedItem::Local(*rec),
+                        LibraryEntry::CloudOnly { cv, .. } => InspectedItem::Cloud(*cv),
+                    })
+                })
+        } else {
+            self.inspected_clip_path
+                .as_deref()
+                .and_then(|path| self.recordings.iter().find(|r| r.path == path))
+                .filter(|r| {
+                    filtered.iter().any(|e| match e {
+                        LibraryEntry::Local { rec, .. } => rec.path == r.path,
+                        LibraryEntry::CloudOnly { .. } => false,
+                    }) || (r.is_clip && self.clips_scope == ClipsScope::Originals)
+                })
+                .map(InspectedItem::Local)
+                .or_else(|| {
+                    filtered.first().map(|e| match e {
+                        LibraryEntry::Local { rec, .. } => InspectedItem::Local(*rec),
+                        LibraryEntry::CloudOnly { cv, .. } => InspectedItem::Cloud(*cv),
+                    })
+                })
+        };
 
         let show_side_inspector = self.selected_clip.is_none() && inspected.is_some();
         let win_w = f32::from(viewport.width).max(900.0);
@@ -4228,12 +5462,16 @@ impl ClipLiteApp {
         }
 
         div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
             .flex_col()
             .gap_3()
-            // Arke-style Library Filter & View Toolbar
+            // Arke-style Library Filter & View Toolbar (pinned above scroll area)
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -4301,7 +5539,7 @@ impl ClipLiteApp {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.clips_scope = ClipsScope::Cloud;
                                             this.clips_game_filter = None;
-                                            if this.gdrive_connected {
+                                            if this.cloud_backend_ready() {
                                                 this.refresh_cloud_videos(window, cx);
                                             }
                                             cx.notify();
@@ -4400,6 +5638,9 @@ impl ClipLiteApp {
                                         this.recordings = this.engine.recordings();
                                         this.snap = this.engine.snapshot();
                                         this.ensure_thumbnails_loaded(window, cx);
+                                        if this.cloud_backend_ready() {
+                                            this.refresh_cloud_videos(window, cx);
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -4418,9 +5659,10 @@ impl ClipLiteApp {
                             ),
                     ),
             )
-            // Secondary Filter & Search Toolbar (Search + Date + Highlights/Uploaded + Sort)
+            // Secondary Filter & Search Toolbar (pinned above scroll area)
             .child(
                 div()
+                    .flex_shrink_0()
                     .w_full()
                     .flex()
                     .flex_wrap()
@@ -4607,19 +5849,27 @@ impl ClipLiteApp {
                         )
                     }),
             )
-            // Main 2-column Arke Explorer layout: Cloud View OR Local Gallery/List + Right Inspector
+            // Main 2-column Arke Explorer layout: independent scroll for left gallery/list and pinned right inspector
             .child(if self.clips_scope == ClipsScope::Cloud {
                 self.render_cloud_library_body(active_query, p, cx)
                     .into_any_element()
             } else {
                 div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .flex()
-                    .items_start()
+                    .items_stretch()
                     .gap_3()
                     .child(
                         div()
+                            .id(("clips-list-scroll", self.clips_scope as usize))
                             .flex_1()
                             .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .pr_1()
                             .child(if filtered.is_empty() {
                                 self.card(p)
                                     .p_8()
@@ -4654,10 +5904,13 @@ impl ClipLiteApp {
                                     .grid()
                                     .grid_cols(cols as u16)
                                     .gap_3()
-                                    .children(filtered.iter().enumerate().map(|(idx, item)| {
-                                        let is_selected = inspected
-                                            .map(|ins| ins.path == item.path)
-                                            .unwrap_or(false);
+                                    .children(filtered.iter().enumerate().map(|(idx, entry)| match entry {
+                                        LibraryEntry::Local { rec: item, in_cloud } => {
+                                        let in_cloud = *in_cloud;
+                                        let is_selected = matches!(
+                                            inspected,
+                                            Some(InspectedItem::Local(ins)) if ins.path == item.path
+                                        );
                                         let is_active_rec = self.snap.recording
                                             && self
                                                 .snap
@@ -4700,9 +5953,11 @@ impl ClipLiteApp {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if this.inspected_clip_path.as_deref()
                                                     != Some(path_sel.as_str())
+                                                    || this.inspected_cloud_id.is_some()
                                                 {
                                                     this.inspected_clip_path =
                                                         Some(path_sel.clone());
+                                                    this.inspected_cloud_id = None;
                                                     this.inspector_anim_gen =
                                                         this.inspector_anim_gen.wrapping_add(1);
                                                     cx.notify();
@@ -4760,32 +6015,58 @@ impl ClipLiteApp {
                                                             )
                                                             .into_any_element()
                                                     })
-                                                    // Top-left Game Badge
+                                                    // Top-left Game Badge (+ optional Cloud badge if already uploaded)
                                                     .child(
                                                         div()
                                                             .absolute()
                                                             .top_2()
                                                             .left_2()
-                                                            .px_2()
-                                                            .py(px(2.))
-                                                            .rounded(px(5.))
-                                                            .bg(rgba(0x0b0d12cc))
                                                             .flex()
                                                             .items_center()
                                                             .gap_1()
                                                             .child(
                                                                 div()
-                                                                    .size(px(6.))
-                                                                    .rounded_full()
-                                                                    .bg(badge_color),
+                                                                    .px_2()
+                                                                    .py(px(2.))
+                                                                    .rounded(px(5.))
+                                                                    .bg(rgba(0x0b0d12cc))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(6.))
+                                                                            .rounded_full()
+                                                                            .bg(badge_color),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_medium()
+                                                                            .text_color(rgb(0xffffff))
+                                                                            .child(item.game_name.clone()),
+                                                                    ),
                                                             )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_medium()
-                                                                    .text_color(rgb(0xffffff))
-                                                                    .child(item.game_name.clone()),
-                                                            ),
+                                                            .when(in_cloud, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py(px(2.))
+                                                                        .rounded(px(5.))
+                                                                        .bg(rgba(0x0284c7e6))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap_1()
+                                                                        .text_size(px(11.))
+                                                                        .font_semibold()
+                                                                        .text_color(rgb(0xffffff))
+                                                                        .child(
+                                                                            Icon::new(IconName::Globe)
+                                                                                .size(px(10.)),
+                                                                        )
+                                                                        .child("云盘"),
+                                                                )
+                                                            }),
                                                     )
                                                     // Top-right Recording or Kill Highlight Badge
                                                     .when(is_active_rec, |el| {
@@ -5076,6 +6357,379 @@ impl ClipLiteApp {
                                                             .into_any_element()
                                                     }),
                                             )
+                                            .into_any_element()
+                                        }
+                                        LibraryEntry::CloudOnly {
+                                            cv,
+                                            game_name,
+                                            codec,
+                                            clip_range_label,
+                                            sort_unix,
+                                            ..
+                                        } => {
+                                            let is_selected = matches!(
+                                                inspected,
+                                                Some(InspectedItem::Cloud(ins)) if ins.id == cv.id
+                                            );
+                                            let is_dl = self.cloud_downloading_id.as_deref()
+                                                == Some(cv.id.as_str());
+                                            let badge_color = game_accent_color(game_name, p);
+                                            let friendly_time = if *sort_unix > 0 {
+                                                format_unix_short(*sort_unix)
+                                            } else {
+                                                cv.created_time.clone()
+                                            };
+                                            let id_sel = cv.id.clone();
+                                            let cv_trim = (*cv).clone();
+                                            let url_open = cv.share_url.clone();
+                                            let url_copy = cv.share_url.clone();
+                                            let fav_id = cv.id.clone();
+                                            let fav_name = cv.name.clone();
+                                            let is_fav = cv.is_favorite;
+                                            let hover_border = rgb(0x0ea5e9);
+
+                                            div()
+                                                .id(("gallery-cloud-card", idx))
+                                                .w_full()
+                                                .min_w_0()
+                                                .rounded(px(10.))
+                                                .bg(p.card_bg)
+                                                .border_1()
+                                                .border_color(if is_selected {
+                                                    rgb(0x0ea5e9)
+                                                } else {
+                                                    p.border
+                                                })
+                                                .overflow_hidden()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.border_color(hover_border))
+                                                .flex()
+                                                .flex_col()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.inspected_cloud_id.as_deref()
+                                                        != Some(id_sel.as_str())
+                                                        || this.inspected_clip_path.is_some()
+                                                    {
+                                                        this.inspected_cloud_id =
+                                                            Some(id_sel.clone());
+                                                        this.inspected_clip_path = None;
+                                                        this.inspector_anim_gen =
+                                                            this.inspector_anim_gen.wrapping_add(1);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                // 16:9 Cloud Cover + Prominent Cloud Badge
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .w_full()
+                                                        .h(px(thumb_h))
+                                                        .bg(rgb(0x0f172a))
+                                                        .overflow_hidden()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .text_color(rgb(0x38bdf8))
+                                                                .child(
+                                                                    Icon::new(IconName::Globe)
+                                                                        .size(px(24.)),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(rgb(0x94a3b8))
+                                                                        .child(if is_dl {
+                                                                            "正在下载到缓存..."
+                                                                        } else {
+                                                                            "云盘存储 · 点下方下载剪辑"
+                                                                        }),
+                                                                ),
+                                                        )
+                                                        // Top-left Game Badge + Cloud Pill
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .top_2()
+                                                                .left_2()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .px_2()
+                                                                        .py(px(2.))
+                                                                        .rounded(px(5.))
+                                                                        .bg(rgba(0x0b0d12cc))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap_1()
+                                                                        .child(
+                                                                            div()
+                                                                                .size(px(6.))
+                                                                                .rounded_full()
+                                                                                .bg(badge_color),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_medium()
+                                                                                .text_color(rgb(
+                                                                                    0xffffff,
+                                                                                ))
+                                                                                .child(
+                                                                                    game_name
+                                                                                        .clone(),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py(px(2.))
+                                                                        .rounded(px(5.))
+                                                                        .bg(rgb(0x0284c7))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap_1()
+                                                                        .text_size(px(11.))
+                                                                        .font_semibold()
+                                                                        .text_color(rgb(0xffffff))
+                                                                        .child(
+                                                                            Icon::new(
+                                                                                IconName::Globe,
+                                                                            )
+                                                                            .size(px(10.)),
+                                                                        )
+                                                                        .child("云盘"),
+                                                                ),
+                                                        )
+                                                        // Top-right Favorite Star Toggle
+                                                        .child(
+                                                            div()
+                                                                .id(("cloud-card-fav", idx))
+                                                                .absolute()
+                                                                .top_2()
+                                                                .right_2()
+                                                                .size(px(22.))
+                                                                .rounded(px(5.))
+                                                                .bg(if is_fav {
+                                                                    rgb(0xf59e0b)
+                                                                } else {
+                                                                    rgba(0x0b0d12bb)
+                                                                })
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_color(rgb(0xffffff))
+                                                                .child(
+                                                                    Icon::new(if is_fav {
+                                                                        IconName::StarFill
+                                                                    } else {
+                                                                        IconName::Star
+                                                                    })
+                                                                    .size(px(12.)),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.toggle_cloud_favorite(
+                                                                            fav_id.clone(),
+                                                                            fav_name.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        // Bottom-left Codec + Range Pill
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .bottom_2()
+                                                                .left_2()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py(px(1.))
+                                                                        .rounded(px(4.))
+                                                                        .bg(rgba(0x0b0d12bb))
+                                                                        .text_xs()
+                                                                        .text_color(rgb(0xe5e7eb))
+                                                                        .child(codec.clone()),
+                                                                )
+                                                                .when_some(
+                                                                    clip_range_label.clone(),
+                                                                    |el, range| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .px_1p5()
+                                                                                .py(px(1.))
+                                                                                .rounded(px(4.))
+                                                                                .bg(p.purple)
+                                                                                .text_xs()
+                                                                                .font_medium()
+                                                                                .text_color(rgb(
+                                                                                    0xffffff,
+                                                                                ))
+                                                                                .child(range),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        // Bottom-right File Size Pill
+                                                        .child(
+                                                            div()
+                                                                .absolute()
+                                                                .bottom_2()
+                                                                .right_2()
+                                                                .px_1p5()
+                                                                .py(px(1.))
+                                                                .rounded(px(4.))
+                                                                .bg(rgba(0x0b0d12cc))
+                                                                .text_xs()
+                                                                .font_medium()
+                                                                .text_color(rgb(0xffffff))
+                                                                .child(storage::format_bytes(
+                                                                    cv.size_bytes,
+                                                                )),
+                                                        ),
+                                                )
+                                                // Footer Metadata + Quick Cloud Actions
+                                                .child(
+                                                    div()
+                                                        .p_2p5()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(2.))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap_2()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_semibold()
+                                                                                .text_color(
+                                                                                    p.text_primary,
+                                                                                )
+                                                                                .truncate()
+                                                                                .child(format!(
+                                                                                    "{game_name} · {friendly_time}"
+                                                                                )),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(p.text_muted)
+                                                                        .truncate()
+                                                                        .child(cv.name.clone()),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .child(
+                                                                    div()
+                                                                        .id(("cloud-card-trim", idx))
+                                                                        .cursor_pointer()
+                                                                        .px_2p5()
+                                                                        .py_1()
+                                                                        .rounded(px(5.))
+                                                                        .bg(rgb(0x0284c7))
+                                                                        .text_xs()
+                                                                        .font_medium()
+                                                                        .text_color(rgb(0xffffff))
+                                                                        .child(if is_dl {
+                                                                            "下载中..."
+                                                                        } else {
+                                                                            "下载剪辑"
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.download_and_trim_cloud_video(
+                                                                                    cv_trim.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap_1()
+                                                                        .child(
+                                                                            Button::new((
+                                                                                "cloud-card-open",
+                                                                                idx,
+                                                                            ))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .icon(
+                                                                                IconName::ExternalLink,
+                                                                            )
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    if let Err(e) =
+                                                                                        storage::open_with_default_player(
+                                                                                            &url_open,
+                                                                                        )
+                                                                                    {
+                                                                                        this.notice =
+                                                                                            e.into();
+                                                                                        cx.notify();
+                                                                                    }
+                                                                                },
+                                                                            )),
+                                                                        )
+                                                                        .child(
+                                                                            Button::new((
+                                                                                "cloud-card-copy",
+                                                                                idx,
+                                                                            ))
+                                                                            .ghost()
+                                                                            .xsmall()
+                                                                            .icon(IconName::Copy)
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    let _ = uploader::copy_text_to_clipboard(&url_copy);
+                                                                                    this.show_toast(
+                                                                                        format!("已复制云盘分享链接：{url_copy}"),
+                                                                                        false,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            )),
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        }
                                     }))
                                     .into_any_element()
                             } else {
@@ -5084,34 +6738,45 @@ impl ClipLiteApp {
                                     .flex()
                                     .flex_col()
                                     .child(self.render_clips_table_header(p))
-                                    .children(self.render_clips_rows(&filtered, p, cx))
+                                    .children(self.render_unified_clips_rows(&filtered, p, cx))
                                     .into_any_element()
                             }),
                     )
-                    // Right-side Arke-style Live Clip Details Inspector (with child clips & favorites!)
+                    // Right-side Arke-style Live Clip Details Inspector (Local clip OR Cloud video!)
                     .when(show_side_inspector, |el| {
-                        let clip = inspected.unwrap();
-                        let child_clips: Vec<RecordingItem> = children_by_parent
-                            .get(&clip.filename.to_ascii_lowercase())
-                            .map(|v| v.iter().map(|c| (*c).clone()).collect())
-                            .unwrap_or_default();
+                        let insp_body = match inspected.unwrap() {
+                            InspectedItem::Local(clip) => {
+                                let child_clips: Vec<RecordingItem> = children_by_parent
+                                    .get(&clip.filename.to_ascii_lowercase())
+                                    .map(|v| v.iter().map(|c| (*c).clone()).collect())
+                                    .unwrap_or_default();
+                                self.render_clip_inspector(clip, &child_clips, p, cx)
+                                    .into_any_element()
+                            }
+                            InspectedItem::Cloud(cv) => {
+                                self.render_cloud_inspector(cv, p, cx).into_any_element()
+                            }
+                        };
                         el.child(
-                            EffectTransition::new(Duration::from_millis(150))
-                                .ease(ease_out_cubic)
-                                .slide_x(px(8.), px(0.))
-                                .fade(0.0, 1.0)
-                                .apply(
-                                    div()
-                                        .relative()
-                                        .w(px(312.))
-                                        .flex_shrink_0()
-                                        .child(self.render_clip_inspector(
-                                            clip,
-                                            &child_clips,
-                                            p,
-                                            cx,
-                                        )),
-                                    ("clip-insp-anim", self.inspector_anim_gen),
+                            div()
+                                .id("clips-inspector-scroll")
+                                .w(px(312.))
+                                .flex_shrink_0()
+                                .h_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(
+                                    EffectTransition::new(Duration::from_millis(150))
+                                        .ease(ease_out_cubic)
+                                        .slide_x(px(8.), px(0.))
+                                        .fade(0.0, 1.0)
+                                        .apply(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .child(insp_body),
+                                            ("clip-insp-anim", self.inspector_anim_gen),
+                                        ),
                                 ),
                         )
                     })
@@ -5219,17 +6884,24 @@ impl ClipLiteApp {
 
         let row_hover = p.row_hover;
         div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
-            .items_start()
+            .items_stretch()
             .gap_3()
             .child(
                 self.card(p)
                     .flex_1()
                     .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_4()
                             .py_2p5()
                             .border_b_1()
@@ -5293,9 +6965,15 @@ impl ClipLiteApp {
                             .into_any_element()
                     } else {
                         div()
-                            .flex()
-                            .flex_col()
-                            .children(filtered_cloud.iter().enumerate().map(|(ci, cv)| {
+                            .id("cloud-list-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .children(filtered_cloud.iter().enumerate().map(|(ci, cv)| {
                                 let is_sel = inspected_cloud
                                     .map(|ic| ic.id == cv.id)
                                     .unwrap_or(false);
@@ -5430,226 +7108,269 @@ impl ClipLiteApp {
                                                     })),
                                             ),
                                     )
-                            }))
+                            })),
+                            )
                             .into_any_element()
                     }),
             )
-            // Right Cloud Inspector
+            // Right Cloud Inspector (pinned independently from list scroll)
             .when_some(inspected_cloud, |el, cv| {
-                let cv_dl = cv.clone();
-                let is_dl = self.cloud_downloading_id.as_deref() == Some(cv.id.as_str());
-                let url_copy = cv.share_url.clone();
-                let url_open = cv.share_url.clone();
-                let fav_id = cv.id.clone();
-                let fname_fav = cv.name.clone();
-                let is_fav = cv.is_favorite;
-                let del_id = cv.id.clone();
-                let del_name = cv.name.clone();
-                let is_confirm = self.pending_cloud_delete_id.as_deref() == Some(cv.id.as_str());
-                let del_label = if is_gdrive {
-                    "从 Google Drive 删除"
-                } else {
-                    "从 Vigil Share 删除"
-                };
-
                 el.child(
-                    self.card(p)
+                    div()
+                        .id("cloud-inspector-scroll")
                         .w(px(312.))
                         .flex_shrink_0()
-                        .p_3p5()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(p.text_primary)
-                                        .truncate()
-                                        .child(cv.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id("cloud-insp-fav")
-                                        .cursor_pointer()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(5.))
-                                        .bg(if is_fav {
-                                            rgb(0xf59e0b)
-                                        } else {
-                                            p.surface_subtle
-                                        })
-                                        .border_1()
-                                        .border_color(if is_fav {
-                                            rgb(0xf59e0b)
-                                        } else {
-                                            p.border
-                                        })
-                                        .text_xs()
-                                        .text_color(if is_fav {
-                                            rgb(0xffffff)
-                                        } else {
-                                            p.text_secondary
-                                        })
-                                        .child(if is_fav { "★ 已收藏" } else { "☆ 收藏" })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.toggle_cloud_favorite(
-                                                fav_id.clone(),
-                                                fname_fav.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("cloud-insp-trim")
-                                .cursor_pointer()
-                                .w_full()
-                                .h(px(34.))
-                                .rounded(px(7.))
-                                .bg(p.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap_2()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(rgb(0xffffff))
-                                .child(Icon::new(IconName::Play).size(px(14.)))
-                                .child(if is_dl {
-                                    "正在下载到缓存..."
-                                } else {
-                                    "下载并进入剪辑"
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.download_and_trim_cloud_video(cv_dl.clone(), window, cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("cloud-insp-copy")
-                                        .flex_1()
-                                        .small()
-                                        .icon(IconName::Copy)
-                                        .label("复制链接")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ = uploader::copy_text_to_clipboard(&url_copy);
-                                            this.notice =
-                                                format!("已复制云盘分享链接：{url_copy}").into();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("cloud-insp-open")
-                                        .flex_1()
-                                        .small()
-                                        .icon(IconName::ExternalLink)
-                                        .label("在线观看")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(e) =
-                                                storage::open_with_default_player(&url_open)
-                                            {
-                                                this.notice = e.into();
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                        )
-                        .child(div().h(px(1.)).bg(p.border_subtle))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(self.prop_row("上传时间", cv.created_time.clone(), p))
-                                .child(self.prop_row(
-                                    "云端大小",
-                                    storage::format_bytes(cv.size_bytes),
-                                    p,
-                                ))
-                                .child(self.prop_row(
-                                    "下载限速",
-                                    if self.snap.config.gdrive_download_limit_mbps > 0.05 {
-                                        format!(
-                                            "{:.1} MB/s",
-                                            self.snap.config.gdrive_download_limit_mbps
-                                        )
-                                    } else {
-                                        "不限速".into()
-                                    },
-                                    p,
-                                ))
-                                .child(self.prop_row(
-                                    "保留状态",
-                                    if is_fav {
-                                        "★ 永久保留（云端免清理）".into()
-                                    } else {
-                                        "按云端上限自动滚动".into()
-                                    },
-                                    p,
-                                )),
-                        )
-                        .child(div().h(px(1.)).bg(p.border_subtle))
-                        .child(if is_fav {
-                            div()
-                                .w_full()
-                                .py_1p5()
-                                .rounded(px(6.))
-                                .bg(p.surface_subtle)
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child("★ 已收藏受永久保护（取消收藏后可删）")
-                                .into_any_element()
-                        } else {
-                            Button::new("cloud-insp-del")
-                                .w_full()
-                                .small()
-                                .map(|b| if is_confirm { b.danger() } else { b.ghost() })
-                                .label(if is_confirm {
-                                    "再次点击确认从云盘删除"
-                                } else {
-                                    del_label
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.pending_cloud_delete_id.as_deref()
-                                        != Some(del_id.as_str())
-                                    {
-                                        this.pending_cloud_delete_id = Some(del_id.clone());
-                                        this.notice =
-                                            format!("再次点击确认从云盘删除 {del_name}").into();
-                                        cx.notify();
-                                        return;
-                                    }
-                                    this.pending_cloud_delete_id = None;
-                                    this.delete_cloud_video_item(
-                                        del_id.clone(),
-                                        del_name.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .into_any_element()
-                        }),
+                        .h_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.render_cloud_inspector(cv, p, cx)),
                 )
+            })
+    }
+
+    fn render_cloud_inspector(
+        &self,
+        cv: &CloudVideoItem,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_gdrive = self.snap.config.share_provider == ShareProvider::GoogleDrive;
+        let cv_dl = cv.clone();
+        let is_dl = self.cloud_downloading_id.as_deref() == Some(cv.id.as_str());
+        let url_copy = cv.share_url.clone();
+        let url_open = cv.share_url.clone();
+        let fav_id = cv.id.clone();
+        let fname_fav = cv.name.clone();
+        let is_fav = cv.is_favorite;
+        let del_id = cv.id.clone();
+        let del_name = cv.name.clone();
+        let is_confirm = self.pending_cloud_delete_id.as_deref() == Some(cv.id.as_str());
+        let del_label = if is_gdrive {
+            "移入 Google Drive 回收站"
+        } else {
+            "从 Vigil Share 删除"
+        };
+        let (game_name, codec, _, _, _) = storage::parse_filename_meta(&cv.name);
+
+        self.card(p)
+            .w_full()
+            .p_3p5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(0x0284c7))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(10.))
+                                    .font_semibold()
+                                    .text_color(rgb(0xffffff))
+                                    .child(Icon::new(IconName::Globe).size(px(10.)))
+                                    .child("云盘"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(p.text_primary)
+                                    .truncate()
+                                    .child(cv.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("cloud-insp-fav")
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(5.))
+                            .bg(if is_fav {
+                                rgb(0xf59e0b)
+                            } else {
+                                p.surface_subtle
+                            })
+                            .border_1()
+                            .border_color(if is_fav {
+                                rgb(0xf59e0b)
+                            } else {
+                                p.border
+                            })
+                            .text_xs()
+                            .text_color(if is_fav {
+                                rgb(0xffffff)
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(if is_fav { "★ 已收藏" } else { "☆ 收藏" })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_cloud_favorite(
+                                    fav_id.clone(),
+                                    fname_fav.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("cloud-insp-trim")
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(34.))
+                    .rounded(px(7.))
+                    .bg(rgb(0x0284c7))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(rgb(0xffffff))
+                    .child(Icon::new(IconName::Play).size(px(14.)))
+                    .child(if is_dl {
+                        "正在下载到缓存..."
+                    } else {
+                        "下载并进入剪辑"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.download_and_trim_cloud_video(cv_dl.clone(), window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1p5()
+                    .child(
+                        Button::new("cloud-insp-copy")
+                            .flex_1()
+                            .small()
+                            .icon(IconName::Copy)
+                            .label("复制链接")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = uploader::copy_text_to_clipboard(&url_copy);
+                                this.show_toast(
+                                    format!("已复制云盘分享链接：{url_copy}"),
+                                    false,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("cloud-insp-open")
+                            .flex_1()
+                            .small()
+                            .icon(IconName::ExternalLink)
+                            .label("在线观看")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(e) = storage::open_with_default_player(&url_open) {
+                                    this.notice = e.into();
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(p.border_subtle))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.prop_row("存储位置", if is_gdrive { "Google Drive 云盘".into() } else { "Vigil Share 云盘".into() }, p))
+                    .child(self.prop_row("游戏来源", game_name, p))
+                    .child(self.prop_row("编码格式", codec, p))
+                    .child(self.prop_row("上传时间", cv.created_time.clone(), p))
+                    .child(self.prop_row(
+                        "云端大小",
+                        storage::format_bytes(cv.size_bytes),
+                        p,
+                    ))
+                    .child(self.prop_row(
+                        "下载限速",
+                        if self.snap.config.gdrive_download_limit_mbps > 0.05 {
+                            format!(
+                                "{:.1} MB/s",
+                                self.snap.config.gdrive_download_limit_mbps
+                            )
+                        } else {
+                            "不限速".into()
+                        },
+                        p,
+                    ))
+                    .child(self.prop_row(
+                        "保留状态",
+                        if is_fav {
+                            "★ 永久保留（云端免清理）".into()
+                        } else if self.snap.config.gdrive_max_storage_gb <= 0.0 && is_gdrive {
+                            "云端不限配额永久保留".into()
+                        } else {
+                            "按云端上限自动移入回收站".into()
+                        },
+                        p,
+                    )),
+            )
+            .child(div().h(px(1.)).bg(p.border_subtle))
+            .child(if is_fav {
+                div()
+                    .w_full()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child("★ 已收藏受永久保护（取消收藏后可删）")
+                    .into_any_element()
+            } else {
+                Button::new("cloud-insp-del")
+                    .w_full()
+                    .small()
+                    .map(|b| if is_confirm { b.danger() } else { b.ghost() })
+                    .label(if is_confirm {
+                        if is_gdrive {
+                            "再次点击确认移入回收站"
+                        } else {
+                            "再次点击确认从云盘删除"
+                        }
+                    } else {
+                        del_label
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.pending_cloud_delete_id.as_deref() != Some(del_id.as_str()) {
+                            this.pending_cloud_delete_id = Some(del_id.clone());
+                            this.notice = format!("再次点击确认移除云盘文件 {del_name}").into();
+                            cx.notify();
+                            return;
+                        }
+                        this.pending_cloud_delete_id = None;
+                        this.delete_cloud_video_item(del_id.clone(), del_name.clone(), window, cx);
+                    }))
+                    .into_any_element()
             })
     }
 
@@ -6778,6 +8499,7 @@ impl ClipLiteApp {
             (SettingsSection::Automation, IconName::Bot, "自动录制与对局"),
             (SettingsSection::Storage, IconName::HardDrive, "存储与路径"),
             (SettingsSection::Share, IconName::Globe, "在线分享"),
+            (SettingsSection::About, IconName::RefreshCw, "关于与更新"),
         ];
 
         let section_title = match sec {
@@ -6787,6 +8509,7 @@ impl ClipLiteApp {
             SettingsSection::Automation => "自动录制与对局",
             SettingsSection::Storage => "存储与路径",
             SettingsSection::Share => "在线分享",
+            SettingsSection::About => "关于与更新",
         };
 
         let ind_heights: Vec<f32> = nav_items
@@ -6803,18 +8526,27 @@ impl ClipLiteApp {
             .collect();
 
         div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
-            .items_start()
+            .items_stretch()
             .gap_5()
-            // Left Argus-style settings category rail (spring-animated 3px rounded blue indicator)
+            // Left Argus-style settings category rail (pinned independently from right scroll)
             .child(
                 div()
+                    .id("settings-nav-scroll")
                     .w(px(196.))
                     .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(
+                    .h_full()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(
                         nav_items
                             .iter()
                             .enumerate()
@@ -6864,23 +8596,32 @@ impl ClipLiteApp {
                                     .child(Icon::new(icon).size(px(15.)))
                                     .child(div().text_sm().child(label))
                             }),
+                        ),
                     ),
             )
-            // Right Fluent single-row settings stack with smooth section transition
+            // Right Fluent single-row settings stack with independent scroll & smooth section transition
             .child(
-                EffectTransition::new(Duration::from_millis(160))
-                    .ease(ease_out_cubic)
-                    .slide_y(px(6.), px(0.))
-                    .fade(0.0, 1.0)
-                    .apply(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .max_w(px(860.))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
+                div()
+                    .id(("settings-content-scroll", sec as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .pr_1()
+                    .child(
+                        EffectTransition::new(Duration::from_millis(160))
+                            .ease(ease_out_cubic)
+                            .slide_y(px(6.), px(0.))
+                            .fade(0.0, 1.0)
+                            .apply(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .max_w(px(860.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
                     // Section Header + Persistent Save Button
                     .child(
                         div()
@@ -6908,13 +8649,48 @@ impl ClipLiteApp {
                                     ),
                             )
                             .child(
-                                Button::new("btn-save-cfg")
-                                    .primary()
-                                    .small()
-                                    .label("保存设置")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_settings(cx);
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when_some(
+                                        self.settings_save_badge.clone(),
+                                        |el, (msg, is_err, _)| {
+                                            let badge_color =
+                                                if is_err { p.danger } else { p.success };
+                                            el.child(
+                                                div()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .bg(p.card_bg)
+                                                    .border_1()
+                                                    .border_color(badge_color)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(badge_color)
+                                                    .when(!is_err, |el| {
+                                                        el.child(
+                                                            Icon::new(IconName::CircleCheck)
+                                                                .size(px(12.)),
+                                                        )
+                                                    })
+                                                    .child(msg),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        Button::new("btn-save-cfg")
+                                            .primary()
+                                            .small()
+                                            .label("保存设置")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_settings(cx);
+                                            })),
+                                    ),
                             ),
                     )
                     .when(sec == SettingsSection::Appearance, |el| {
@@ -7278,13 +9054,23 @@ impl ClipLiteApp {
                         .child(self.setting_row(
                             IconName::Frame,
                             "画面捕获模式",
-                            "",
+                            "「仅游戏窗口」不录桌宠/置顶浮窗；若游戏以管理员运行，请同样以管理员启动 Vigil",
                             self.segmented_track(p)
                                 .child(
                                     self.seg_opt("cap-mon", "主显示器", is_mon, p).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.draft.capture_mode = CaptureMode::Monitor;
-                                            cx.notify();
+                                            let mut persisted = this.snap.config.clone();
+                                            persisted.capture_mode = CaptureMode::Monitor;
+                                            match this.engine.update_config(persisted) {
+                                                Ok(()) => {
+                                                    this.snap.config.capture_mode = CaptureMode::Monitor;
+                                                    this.show_toast("已切换并保存：主显示器捕获", false, cx);
+                                                }
+                                                Err(e) => {
+                                                    this.show_toast(format!("保存失败：{e}"), true, cx);
+                                                }
+                                            }
                                         }),
                                     ),
                                 )
@@ -7292,7 +9078,17 @@ impl ClipLiteApp {
                                     self.seg_opt("cap-win", "仅游戏窗口", !is_mon, p).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.draft.capture_mode = CaptureMode::GameWindow;
-                                            cx.notify();
+                                            let mut persisted = this.snap.config.clone();
+                                            persisted.capture_mode = CaptureMode::GameWindow;
+                                            match this.engine.update_config(persisted) {
+                                                Ok(()) => {
+                                                    this.snap.config.capture_mode = CaptureMode::GameWindow;
+                                                    this.show_toast("已切换并保存：仅游戏窗口捕获（下次录制生效）", false, cx);
+                                                }
+                                                Err(e) => {
+                                                    this.show_toast(format!("保存失败：{e}"), true, cx);
+                                                }
+                                            }
                                         }),
                                     ),
                                 ),
@@ -8412,6 +10208,85 @@ impl ClipLiteApp {
                                             ),
                                     )
                                     .into_any_element()
+                            } else if is_confirming {
+                                let ggb_input = self
+                                    .input_gdrive_max_gb
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                let eff_max_gb = if ggb_input.is_empty() {
+                                    0.0
+                                } else {
+                                    ggb_input
+                                        .parse::<f64>()
+                                        .map(|v| v.max(0.0))
+                                        .unwrap_or(self.draft.gdrive_max_storage_gb)
+                                };
+                                let (warn_text, border_col, text_col) = if is_gdrive {
+                                    if eff_max_gb <= 0.0 {
+                                        (
+                                            format!(
+                                                "当前 Google Drive 云端配额：不限制（待上传 {elig_count} 个共 {}，不会触发自动清理）",
+                                                storage::format_bytes(elig_bytes)
+                                            ),
+                                            p.border,
+                                            p.text_secondary,
+                                        )
+                                    } else {
+                                        let max_bytes =
+                                            (eff_max_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+                                        if elig_bytes > max_bytes {
+                                            (
+                                                format!(
+                                                    "警告：待上传总计 {} 超过 Google Drive 云端上限 {:.0} GB！启动将被自动拦截，请先将下方上限改为 0（不限制）或调大后再确认",
+                                                    storage::format_bytes(elig_bytes),
+                                                    eff_max_gb
+                                                ),
+                                                p.danger,
+                                                p.danger,
+                                            )
+                                        } else {
+                                            (
+                                                format!(
+                                                    "当前 Google Drive 云端配额上限：{:.0} GB（若云端原有文件 + 本次 {} 超出上限，最旧未收藏云端文件将移入回收站保留 30 天）",
+                                                    eff_max_gb,
+                                                    storage::format_bytes(elig_bytes)
+                                                ),
+                                                p.amber,
+                                                p.amber,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    (
+                                        format!(
+                                            "将上传 {elig_count} 个未收藏本地视频（{}）到 Vigil Share 自建服务器，确认成功后逐个删除本地文件",
+                                            storage::format_bytes(elig_bytes)
+                                        ),
+                                        p.border,
+                                        p.text_secondary,
+                                    )
+                                };
+
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(row)
+                                    .child(
+                                        div()
+                                            .px_3p5()
+                                            .py_2()
+                                            .rounded(px(8.))
+                                            .bg(p.surface_subtle)
+                                            .border_1()
+                                            .border_color(border_col)
+                                            .text_xs()
+                                            .text_color(text_col)
+                                            .child(warn_text),
+                                    )
+                                    .into_any_element()
                             } else {
                                 row.into_any_element()
                             }
@@ -8488,7 +10363,7 @@ impl ClipLiteApp {
                             .child(self.setting_row(
                                 IconName::HardDrive,
                                 "Google Drive 云端存储上限",
-                                "",
+                                "填 0 表示不限制（推荐）；设为正数时，超出配额会把云端最旧未收藏视频移入回收站",
                                 div()
                                     .flex()
                                     .items_center()
@@ -8716,8 +10591,441 @@ impl ClipLiteApp {
                                     ),
                             )
                         })
+                    })
+                    .when(sec == SettingsSection::About, |el| {
+                        let checked_str = if self.update_last_checked_at > 0 {
+                            format_unix_full(self.update_last_checked_at)
+                        } else {
+                            "尚未检查".to_string()
+                        };
+                        let dl_done = self
+                            .update_dl_bytes
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let dl_total = self
+                            .update_dl_total
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let dl_pct: f32 = if dl_total > 0 {
+                            ((dl_done as f64 / dl_total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                        } else {
+                            0.0
+                        };
+
+                        el.child(
+                            self.card(p)
+                                .w_full()
+                                .overflow_hidden()
+                                .px_4()
+                                .py_3p5()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_base()
+                                                        .font_semibold()
+                                                        .text_color(p.text_primary)
+                                                        .child(format!(
+                                                            "Vigil v{}",
+                                                            updater::CURRENT_VERSION
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .max_w_full()
+                                                        .truncate()
+                                                        .px_2()
+                                                        .py(px(1.))
+                                                        .rounded_full()
+                                                        .bg(if self.update_available.is_some() {
+                                                            p.accent_soft
+                                                        } else if self.update_error.is_some() {
+                                                            hsla(0.0, 0.85, 0.55, 0.12)
+                                                        } else {
+                                                            Hsla::from(p.pill_bg)
+                                                        })
+                                                        .text_size(px(11.))
+                                                        .font_semibold()
+                                                        .text_color(
+                                                            if self.update_available.is_some() {
+                                                                p.accent
+                                                            } else if self.update_error.is_some() {
+                                                                p.danger
+                                                            } else {
+                                                                p.text_secondary
+                                                            },
+                                                        )
+                                                        .child(self.update_status_text.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child(format!(
+                                                    "GitHub 仓库：{} · 上次检查：{}",
+                                                    self.draft.update_repo.as_str(),
+                                                    checked_str
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("btn-about-releases")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::ExternalLink)
+                                                .label("GitHub Releases")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let url = updater::releases_page_url(
+                                                        &this.draft.update_repo,
+                                                    );
+                                                    if let Err(e) = updater::open_url_in_browser(&url)
+                                                    {
+                                                        this.notice = e.into();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("btn-about-check-now")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::RefreshCw)
+                                                .label(if self.update_checking {
+                                                    "检查中..."
+                                                } else {
+                                                    "立即检查更新"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.check_for_updates(true, window, cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(self.setting_row(
+                            IconName::Bell,
+                            "自动检查新版本",
+                            "启动 Vigil 及托盘常驻时自动检测 GitHub 最新 Release，并在有新版本时提醒",
+                            Switch::new("sw-auto-check-updates")
+                                .checked(self.draft.auto_check_updates)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.draft.auto_check_updates = *checked;
+                                    let mut persisted = this.snap.config.clone();
+                                    persisted.auto_check_updates = *checked;
+                                    match this.engine.update_config(persisted) {
+                                        Ok(()) => {
+                                            this.snap.config.auto_check_updates = *checked;
+                                            let msg = if *checked {
+                                                "已开启并保存：自动检查更新"
+                                            } else {
+                                                "已关闭并保存：自动检查更新"
+                                            };
+                                            this.show_toast(msg, false, cx);
+                                        }
+                                        Err(e) => {
+                                            this.show_toast(format!("保存失败：{e}"), true, cx);
+                                        }
+                                    }
+                                })),
+                            p,
+                        ))
+                        .when(!self.draft.ignored_update_version.is_empty(), |el| {
+                            let ign = self.draft.ignored_update_version.clone();
+                            el.child(self.setting_row(
+                                IconName::Settings2,
+                                "已忽略的版本提醒",
+                                "点击右侧可恢复之前静音的新版本更新横幅",
+                                Button::new("btn-about-unignore")
+                                    .ghost()
+                                    .small()
+                                    .label(format!("恢复 v{ign} 提醒"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_ignored_update(cx);
+                                    })),
+                                p,
+                            ))
+                        })
+                        .when_some(self.update_available.clone(), |el, rel| {
+                            let rel_url = rel.html_url.clone();
+                            let notes = updater::summarize_release_notes(&rel.body, 12);
+                            let pkg_hint = match (&rel.asset_name, rel.asset_size) {
+                                (Some(name), sz) if sz > 0 => {
+                                    format!(
+                                        "安装包：{}（{} · 下载后将自动校验 SHA-256 并原地升级）",
+                                        name,
+                                        storage::format_bytes(sz)
+                                    )
+                                }
+                                (Some(name), _) => format!("安装包：{name}"),
+                                _ => "未检测到内置安装包，点击按钮将打开网页下载".to_string(),
+                            };
+                            el.child(
+                                self.card(p)
+                                    .px_4()
+                                    .py_3p5()
+                                    .border_color(p.accent)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_semibold()
+                                                            .text_color(p.text_primary)
+                                                            .child(format!(
+                                                                "可用更新：v{} → v{}",
+                                                                updater::CURRENT_VERSION,
+                                                                rel.version
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .text_color(p.text_muted)
+                                                            .child(pkg_hint),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("btn-about-open-rel")
+                                                            .ghost()
+                                                            .small()
+                                                            .icon(IconName::ExternalLink)
+                                                            .label("发布页")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Err(e) =
+                                                                        updater::open_url_in_browser(
+                                                                            &rel_url,
+                                                                        )
+                                                                    {
+                                                                        this.notice = e.into();
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                                    .when(!self.update_downloading, |el| {
+                                                        el.child(
+                                                            Button::new("btn-about-download-install")
+                                                                .primary()
+                                                                .small()
+                                                                .label(format!(
+                                                                    "下载并安装 v{}",
+                                                                    rel.version
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.start_update_download(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(self.update_downloading, |el| {
+                                                        el.child(
+                                                            Button::new("btn-about-cancel-dl")
+                                                                .ghost()
+                                                                .small()
+                                                                .label("取消下载")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.update_dl_cancel.store(
+                                                                            true,
+                                                                            std::sync::atomic::Ordering::Release,
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .when(self.update_downloading, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text_secondary)
+                                                        .child(format!(
+                                                            "正在下载：{} / {} ({:.0}%)",
+                                                            storage::format_bytes(dl_done),
+                                                            storage::format_bytes(
+                                                                dl_total.max(rel.asset_size)
+                                                            ),
+                                                            dl_pct
+                                                        )),
+                                                )
+                                                .child(
+                                                    Progress::new("about-dl-progress")
+                                                        .value(dl_pct),
+                                                ),
+                                        )
+                                    })
+                                    .when(!notes.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .p_3()
+                                                .rounded(px(6.))
+                                                .bg(p.surface_subtle)
+                                                .border_1()
+                                                .border_color(p.border_subtle)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(p.text_primary)
+                                                        .child("更新内容"),
+                                                )
+                                                .children(notes.into_iter().map(|line| {
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(p.text_secondary)
+                                                        .child(line)
+                                                })),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when_some(self.update_error.clone(), |el, err| {
+                            el.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(6.))
+                                    .bg(hsla(0.0, 0.85, 0.55, 0.10))
+                                    .border_1()
+                                    .border_color(p.danger)
+                                    .text_xs()
+                                    .text_color(p.danger)
+                                    .child(err),
+                            )
+                        })
+                        .child(
+                            self.card(p)
+                                .px_4()
+                                .py_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(p.text_primary)
+                                                .child("更新源设置（GitHub Releases）"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_muted)
+                                                .child("公开仓库无需填写 Token；若仓库为私有，可改为公开 Release 仓库或填写只读 GitHub Token"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .child("GitHub 仓库 (owner/repo)"),
+                                        )
+                                        .child(Input::new(&self.input_update_repo)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .child("私有仓库只读 Token（可选）"),
+                                        )
+                                        .child(Input::new(&self.input_update_token)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .child(
+                                            Button::new("btn-about-save-check")
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::RefreshCw)
+                                                .label("保存更新源并检查")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.save_settings(cx);
+                                                    this.check_for_updates(true, window, cx);
+                                                })),
+                                        ),
+                                ),
+                        )
                     }),
                         ("settings-sec-anim", self.settings_anim_gen),
+                    ),
                     ),
             )
     }
@@ -8829,6 +11137,7 @@ impl Render for ClipLiteApp {
                     _ => {}
                 }
             }))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -9016,6 +11325,34 @@ impl Render for ClipLiteApp {
                             ),
                     ),
             )
+            // 1.5. Auto-update banner when a newer GitHub release is available
+            .when_some(self.render_update_banner(&p, cx), |el, banner| el.child(banner))
+            .when(rec && !self.snap.capture_warning.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_1p5()
+                        .bg(hsla(38.0 / 360.0, 0.92, 0.50, 0.14))
+                        .border_b_1()
+                        .border_color(p.amber)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(p.amber)
+                        .child(
+                            div()
+                                .font_semibold()
+                                .child("捕获回退提示："),
+                        )
+                        .child(
+                            div()
+                                .text_color(p.text_primary)
+                                .child(self.snap.capture_warning.clone()),
+                        ),
+                )
+            })
             // 2. Insights Capture Body: Left 76px Icon Rail + Right Full-Width Content
             .child(
                 div()
@@ -9043,17 +11380,29 @@ impl Render for ClipLiteApp {
                                     .flex_col()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(self.render_rail_item(
-                                        "rail-clips",
-                                        NavTab::Clips,
-                                        IconName::GalleryVerticalEnd,
-                                        "录像库",
-                                        Some(self.recordings.len()),
-                                        false,
-                                        &p,
-                                        window,
-                                        cx,
-                                    ))
+                                    .child({
+                                        let local_set: HashSet<String> = self
+                                            .recordings
+                                            .iter()
+                                            .map(|r| r.filename.to_ascii_lowercase())
+                                            .collect();
+                                        let cloud_only_cnt = self
+                                            .cloud_videos
+                                            .iter()
+                                            .filter(|cv| !local_set.contains(&cv.name.to_ascii_lowercase()))
+                                            .count();
+                                        self.render_rail_item(
+                                            "rail-clips",
+                                            NavTab::Clips,
+                                            IconName::GalleryVerticalEnd,
+                                            "录像库",
+                                            Some(self.recordings.len() + cloud_only_cnt),
+                                            false,
+                                            &p,
+                                            window,
+                                            cx,
+                                        )
+                                    })
                                     .child(self.render_rail_item(
                                         "rail-overview",
                                         NavTab::Overview,
@@ -9104,38 +11453,69 @@ impl Render for ClipLiteApp {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("main-scroll")
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .p_4()
-                            .child(
-                                EffectTransition::new(Duration::from_millis(180))
-                                    .ease(ease_out_cubic)
-                                    .slide_y(px(8.), px(0.))
-                                    .fade(0.0, 1.0)
-                                    .apply(
-                                        div().relative().child(match self.tab {
-                                            NavTab::Overview => {
-                                                self.render_overview(&p, cx).into_any_element()
-                                            }
-                                            NavTab::Clips => self
-                                                .render_clips(viewport, &p, cx)
-                                                .into_any_element(),
-                                            NavTab::Games => {
-                                                self.render_games(&p, cx).into_any_element()
-                                            }
-                                            NavTab::Settings => self
-                                                .render_settings(&p, window, cx)
-                                                .into_any_element(),
-                                        }),
-                                        ("page-transition", self.tab_anim_gen),
-                                    ),
-                            ),
-                    ),
+                    .child({
+                        let split_scroll = matches!(self.tab, NavTab::Settings)
+                            || (self.tab == NavTab::Clips && self.selected_clip.is_none());
+                        let tab_body = match self.tab {
+                            NavTab::Overview => self.render_overview(&p, cx).into_any_element(),
+                            NavTab::Clips => {
+                                self.render_clips(viewport, &p, cx).into_any_element()
+                            }
+                            NavTab::Games => self.render_games(&p, cx).into_any_element(),
+                            NavTab::Settings => {
+                                self.render_settings(&p, window, cx).into_any_element()
+                            }
+                        };
+                        if split_scroll {
+                            div()
+                                .id("main-viewport")
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .overflow_hidden()
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    EffectTransition::new(Duration::from_millis(180))
+                                        .ease(ease_out_cubic)
+                                        .slide_y(px(8.), px(0.))
+                                        .fade(0.0, 1.0)
+                                        .apply(
+                                            div()
+                                                .relative()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .child(tab_body),
+                                            ("page-transition", self.tab_anim_gen),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("main-scroll")
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .child(
+                                    EffectTransition::new(Duration::from_millis(180))
+                                        .ease(ease_out_cubic)
+                                        .slide_y(px(8.), px(0.))
+                                        .fade(0.0, 1.0)
+                                        .apply(
+                                            div().relative().child(tab_body),
+                                            ("page-transition", self.tab_anim_gen),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                    }),
             )
             // 4. Argus-style Bottom Telemetry Status Bar
             .child(
@@ -9156,7 +11536,41 @@ impl Render for ClipLiteApp {
                             .items_center()
                             .gap_3()
                             .child(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .when_some(self.update_available.clone(), |el, rel| {
+                                el.child(
+                                    div()
+                                        .id("status-update-pill")
+                                        .cursor_pointer()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(p.accent_soft)
+                                        .border_1()
+                                        .border_color(p.accent)
+                                        .text_size(px(10.))
+                                        .font_semibold()
+                                        .text_color(p.accent)
+                                        .child(format!("↑ v{} 可更新", rel.version))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_banner_dismissed = false;
+                                            this.tab = NavTab::Settings;
+                                            this.settings_section = SettingsSection::About;
+                                            this.tab_anim_gen = this.tab_anim_gen.wrapping_add(1);
+                                            this.settings_anim_gen =
+                                                this.settings_anim_gen.wrapping_add(1);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(format!("引擎 {}", self.snap.active_encoder))
+                            .when(!self.snap.active_capture_mode.is_empty(), |el| {
+                                let is_fb = !self.snap.capture_warning.is_empty();
+                                el.child(
+                                    div()
+                                        .text_color(if is_fb { p.amber } else { p.text_muted })
+                                        .child(format!("捕获 {}", self.snap.active_capture_mode)),
+                                )
+                            })
                             .child(format!(
                                 "录像 {} 个 · {}",
                                 self.snap.storage.file_count,
@@ -9228,6 +11642,66 @@ impl Render for ClipLiteApp {
                     ),
             )
             })
+            .when_some(self.toast_msg.clone(), |el, (msg, is_err, _)| {
+                let tone = if is_err { p.danger } else { p.success };
+                el.child(
+                    div()
+                        .id("floating-toast")
+                        .absolute()
+                        .bottom(px(40.))
+                        .right(px(16.))
+                        .max_w(px(440.))
+                        .px_3p5()
+                        .py_2p5()
+                        .rounded(px(10.))
+                        .bg(p.card_bg)
+                        .border_1()
+                        .border_color(tone)
+                        .shadow_lg()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toast_msg = None;
+                            cx.notify();
+                        }))
+                        .child(if is_err {
+                            div()
+                                .size(px(16.))
+                                .rounded_full()
+                                .bg(p.danger)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
+                                .font_bold()
+                                .text_color(rgb(0xffffff))
+                                .child("!")
+                                .into_any_element()
+                        } else {
+                            Icon::new(IconName::CircleCheck)
+                                .size(px(16.))
+                                .text_color(p.success)
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(p.text_primary)
+                                .child(msg),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("×"),
+                        ),
+                )
+            })
     }
 }
 
@@ -9263,6 +11737,34 @@ fn game_accent_color(game: &str, p: &Palette) -> Rgba {
     } else {
         p.success
     }
+}
+
+fn parse_cloud_timestamp_unix(filename: &str, created_time: &str) -> i64 {
+    let mut stem = filename
+        .strip_suffix(".mp4")
+        .or_else(|| filename.strip_suffix(".mkv"))
+        .unwrap_or(filename);
+    if let Some(rest) = stem.strip_prefix("clip_") {
+        if let Some((_, after_range)) = rest.split_once('_') {
+            stem = after_range;
+        }
+    }
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() >= 2 && parts[0].len() == 8 && parts[1].len() == 6 {
+        let candidate = format!("{}_{}", parts[0], parts[1]);
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(&candidate, "%Y%m%d_%H%M%S") {
+            if let Some(dt) = Local.from_local_datetime(&ndt).earliest() {
+                return dt.timestamp();
+            }
+        }
+    }
+    let ct = created_time.trim();
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(ct, "%Y-%m-%d %H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(ct, "%Y-%m-%d %H:%M:%S"))
+    {
+        return Utc.from_utc_datetime(&ndt).timestamp();
+    }
+    0
 }
 
 fn format_unix_short(ts: i64) -> String {
