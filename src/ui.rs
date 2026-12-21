@@ -12,6 +12,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     progress::Progress,
     slider::{Slider, SliderEvent, SliderState, SliderValue},
+    spinner::Spinner,
     switch::Switch,
     theme::{Theme, ThemeMode},
 };
@@ -41,6 +42,12 @@ enum NavTab {
     Clips,
     Games,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecTransition {
+    Starting,
+    Stopping,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -390,6 +397,8 @@ pub struct ClipLiteApp {
     settings_anim_gen: u64,
     inspector_anim_gen: u64,
     snap: EngineSnapshot,
+    rec_transition: Option<RecTransition>,
+    rec_transition_hwnd: Option<isize>,
     draft: AppConfig,
     recordings: Vec<RecordingItem>,
     processes: Vec<WindowProcess>,
@@ -437,8 +446,9 @@ pub struct ClipLiteApp {
     preview_image: Option<Arc<RenderImage>>,
     clip_marks: Vec<HighlightMark>,
     marks_loading: bool,
-    clip_waveform: Vec<f32>,
+    clip_waveform: Arc<Vec<f32>>,
     waveform_loading: bool,
+    waveform_cancel: Arc<std::sync::atomic::AtomicBool>,
     slider_timeline: Entity<SliderState>,
     _slider_sub: Subscription,
     slider_trim_range: Entity<SliderState>,
@@ -710,6 +720,7 @@ impl ClipLiteApp {
             match event {
                 SliderEvent::Change(val) => {
                     let target = (val.end() as f64).clamp(0.0, (dur - 0.05).max(0.0));
+                    let was_dragging = this.preview_dragging;
                     this.preview_dragging = true;
                     this.play_until_sec = None;
                     if this.preview_playing {
@@ -717,6 +728,10 @@ impl ClipLiteApp {
                         if let Some(ref player) = this.preview_player {
                             player.set_playing(false);
                         }
+                    }
+                    // Coalesce sub-80ms mouse drag jitter so high-polling mice don't flood seeks/repaints
+                    if was_dragging && (target - this.playhead_sec).abs() < 0.08 {
+                        return;
                     }
                     this.playhead_sec = target;
                     if let Some(ref player) = this.preview_player {
@@ -825,6 +840,8 @@ impl ClipLiteApp {
             settings_anim_gen: 0,
             inspector_anim_gen: 0,
             snap,
+            rec_transition: None,
+            rec_transition_hwnd: None,
             draft,
             recordings,
             processes,
@@ -869,8 +886,9 @@ impl ClipLiteApp {
             preview_image: None,
             clip_marks: Vec::new(),
             marks_loading: false,
-            clip_waveform: Vec::new(),
+            clip_waveform: Arc::new(Vec::new()),
             waveform_loading: false,
+            waveform_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             slider_timeline,
             _slider_sub,
             slider_trim_range,
@@ -1445,7 +1463,7 @@ impl ClipLiteApp {
                 let res = this.update_in(cx, |this, _win, cx| {
                     this.thumb_in_flight.remove(&path);
                     if let Some(frame) = decoded {
-                        this.thumb_cache.insert(path, frame.to_render_image());
+                        this.thumb_cache.insert(path, frame.into_render_image());
                     }
                     cx.notify();
                 });
@@ -1458,12 +1476,78 @@ impl ClipLiteApp {
     }
 
     fn start_poller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let eng = self.engine.clone();
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(1000))
                 .await;
+
+            // Perform ALL blocking TCP IPC on background_executor so a busy tray daemon can
+            // never freeze the GPUI main window ("Not Responding").
+            let poll_meta = this
+                .update_in(cx, |this, _win, _cx| {
+                    let next_tick = this.sample_tick.wrapping_add(1);
+                    (
+                        this.snap.recording,
+                        this.snap.storage.file_count,
+                        this.snap.storage.total_bytes,
+                        this.snap.match_state.clone(),
+                        this.snap.active_capture_mode.clone(),
+                        this.snap.capture_warning.clone(),
+                        this.snap.border_warning.clone(),
+                        this.snap.last_error.clone(),
+                        this.tab == NavTab::Games && next_tick % 3 == 0,
+                    )
+                })
+                .ok();
+            let Some((
+                prev_rec,
+                prev_files,
+                prev_bytes,
+                prev_match,
+                prev_cap_mode,
+                prev_cap_warn,
+                prev_border_warn,
+                prev_err,
+                want_procs,
+            )) = poll_meta
+            else {
+                break;
+            };
+
+            let eng_bg = eng.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let snap = eng_bg.try_snapshot()?;
+                    let state_changed = snap.recording != prev_rec
+                        || snap.storage.file_count != prev_files
+                        || snap.storage.total_bytes != prev_bytes
+                        || snap.match_state != prev_match
+                        || snap.active_capture_mode != prev_cap_mode
+                        || snap.capture_warning != prev_cap_warn
+                        || snap.border_warning != prev_border_warn
+                        || snap.last_error != prev_err;
+                    let recs = if state_changed {
+                        Some(eng_bg.recordings())
+                    } else {
+                        None
+                    };
+                    let procs = if want_procs {
+                        Some(eng_bg.processes())
+                    } else {
+                        None
+                    };
+                    Some((snap, state_changed, recs, procs))
+                })
+                .await;
+
+            let Some((snap, state_changed, recs, procs)) = fetched else {
+                continue;
+            };
+
             let res = this.update_in(cx, |this, _window, cx| {
-                if this.poll_engine() {
+                if this.apply_polled_snapshot(snap, state_changed, recs, procs) {
                     cx.notify();
                 }
             });
@@ -1474,26 +1558,21 @@ impl ClipLiteApp {
         .detach();
     }
 
+    /// Apply a background-fetched snapshot on the UI thread (zero blocking I/O).
     /// Returns `true` only when UI state actually changed (avoids pointless idle repaints).
-    fn poll_engine(&mut self) -> bool {
-        let Some(snap) = self.engine.try_snapshot() else {
-            return false;
-        };
+    fn apply_polled_snapshot(
+        &mut self,
+        snap: EngineSnapshot,
+        state_changed: bool,
+        recs: Option<Vec<RecordingItem>>,
+        procs: Option<Vec<WindowProcess>>,
+    ) -> bool {
         let now = Instant::now();
         let dt_sec = now.duration_since(self.last_poll_at).as_secs_f64().max(0.1);
         self.last_poll_at = now;
         self.sample_tick = self.sample_tick.wrapping_add(1);
 
         let was_recording = self.snap.recording;
-        let state_changed = snap.recording != was_recording
-            || snap.storage.file_count != self.snap.storage.file_count
-            || snap.storage.total_bytes != self.snap.storage.total_bytes
-            || snap.match_state != self.snap.match_state
-            || snap.active_capture_mode != self.snap.active_capture_mode
-            || snap.capture_warning != self.snap.capture_warning
-            || snap.border_warning != self.snap.border_warning
-            || snap.last_error != self.snap.last_error;
-
         if snap.recording {
             if !was_recording {
                 self.border_banner_dismissed = false;
@@ -1539,12 +1618,12 @@ impl ClipLiteApp {
         self.snap = snap;
 
         let mut list_updated = false;
-        if state_changed {
-            self.recordings = self.engine.recordings();
+        if let Some(r) = recs {
+            self.recordings = r;
             list_updated = true;
         }
-        if self.tab == NavTab::Games && self.sample_tick % 3 == 0 {
-            self.processes = self.engine.processes();
+        if let Some(p) = procs {
+            self.processes = p;
             list_updated = true;
         }
 
@@ -1560,46 +1639,150 @@ impl ClipLiteApp {
     }
 
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if self.rec_transition.is_some() {
+            return;
+        }
+        let eng = self.engine.clone();
+        let started_at = Instant::now();
+        let min_vis = Duration::from_millis(450);
+
         if self.snap.recording {
-            let eng = self.engine.clone();
+            self.rec_transition = Some(RecTransition::Stopping);
+            self.rec_transition_hwnd = None;
             self.notice = "正在停止并封口 MP4...".into();
             cx.notify();
-            std::thread::spawn(move || eng.stop_recording());
-            return;
+
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn({
+                        let eng = eng.clone();
+                        async move {
+                            eng.stop_recording();
+                        }
+                    })
+                    .await;
+                if let Some(rem) = min_vis.checked_sub(started_at.elapsed()) {
+                    cx.background_executor().timer(rem).await;
+                }
+                let (snap, recs) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let snap = eng.try_snapshot();
+                        let recs = eng.recordings();
+                        (snap, recs)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.rec_transition = None;
+                    this.rec_transition_hwnd = None;
+                    if let Some(snap) = snap {
+                        this.snap = snap;
+                    }
+                    this.recordings = recs;
+                    if this.snap.recording {
+                        this.show_toast("停止录制超时或仍在封口，请稍候刷新", true, cx);
+                    } else {
+                        this.last_frames = 0;
+                        this.live_fps = 0.0;
+                        this.show_toast("录制已停止并完成封口", false, cx);
+                    }
+                });
+            })
+            .detach();
         } else {
-            match self.engine.start_manual(Some("Manual".into()), None) {
-                Ok(()) => {
-                    self.notice = "正在录制主显示器".into();
+            self.rec_transition = Some(RecTransition::Starting);
+            self.rec_transition_hwnd = None;
+            self.notice = "正在初始化录制...".into();
+            cx.notify();
+
+            cx.spawn(async move |this, cx| {
+                let (res, snap) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let res = eng.start_manual(Some("Manual".into()), None);
+                        let snap = eng.try_snapshot();
+                        (res, snap)
+                    })
+                    .await;
+                if res.is_ok() {
+                    if let Some(rem) = min_vis.checked_sub(started_at.elapsed()) {
+                        cx.background_executor().timer(rem).await;
+                    }
                 }
-                Err(e) => {
-                    self.notice = format!("启动失败：{e}").into();
-                }
-            }
+                let _ = this.update(cx, |this, cx| {
+                    this.rec_transition = None;
+                    this.rec_transition_hwnd = None;
+                    if let Some(snap) = snap {
+                        this.snap = snap;
+                    }
+                    match res {
+                        Ok(()) => {
+                            this.show_toast("正在录制主显示器", false, cx);
+                        }
+                        Err(e) => {
+                            this.show_toast(format!("启动失败：{e}"), true, cx);
+                        }
+                    }
+                });
+            })
+            .detach();
         }
-        self.snap = self.engine.snapshot();
-        cx.notify();
     }
 
     fn record_window(&mut self, proc: &WindowProcess, cx: &mut Context<Self>) {
-        if self.snap.recording {
-            self.notice = "请先停止当前录制".into();
-            cx.notify();
+        if self.rec_transition.is_some() {
             return;
         }
-        match self
-            .engine
-            .start_manual(Some(proc.exe_name.clone()), Some(proc.hwnd))
-        {
-            Ok(()) => {
-                self.notice = format!("正在录制：{}", proc.exe_name).into();
-                self.tab = NavTab::Overview;
-            }
-            Err(e) => {
-                self.notice = format!("启动失败：{e}").into();
-            }
+        if self.snap.recording {
+            self.show_toast("请先停止当前录制", true, cx);
+            return;
         }
-        self.snap = self.engine.snapshot();
+        let eng = self.engine.clone();
+        let exe_name = proc.exe_name.clone();
+        let hwnd = proc.hwnd;
+        let started_at = Instant::now();
+        let min_vis = Duration::from_millis(450);
+
+        self.rec_transition = Some(RecTransition::Starting);
+        self.rec_transition_hwnd = Some(hwnd);
+        self.notice = format!("正在启动录制：{exe_name}...").into();
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (res, snap) = cx
+                .background_executor()
+                .spawn({
+                    let exe_name = exe_name.clone();
+                    async move {
+                        let res = eng.start_manual(Some(exe_name), Some(hwnd));
+                        let snap = eng.try_snapshot();
+                        (res, snap)
+                    }
+                })
+                .await;
+            if res.is_ok() {
+                if let Some(rem) = min_vis.checked_sub(started_at.elapsed()) {
+                    cx.background_executor().timer(rem).await;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.rec_transition = None;
+                this.rec_transition_hwnd = None;
+                if let Some(snap) = snap {
+                    this.snap = snap;
+                }
+                match res {
+                    Ok(()) => {
+                        this.tab = NavTab::Overview;
+                        this.show_toast(format!("正在录制：{exe_name}"), false, cx);
+                    }
+                    Err(e) => {
+                        this.show_toast(format!("启动失败：{e}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn show_toast(
@@ -1779,6 +1962,11 @@ impl ClipLiteApp {
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let gen_id = self.preview_gen;
 
+        self.waveform_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        let wf_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.waveform_cancel = wf_cancel.clone();
+
         self.preview_player = None;
         self.selected_clip = Some(item);
         self.selected_duration = 0.0;
@@ -1786,7 +1974,9 @@ impl ClipLiteApp {
         self.preview_playing = false;
         self.preview_dragging = false;
         self.play_until_sec = None;
-        self.preview_image = None;
+        if let Some(old) = self.preview_image.take() {
+            let _ = window.drop_image(old);
+        }
         self.clip_marks.clear();
         self.stitch_segments.clear();
         self.timeline_view_start = 0.0;
@@ -1822,76 +2012,108 @@ impl ClipLiteApp {
         };
         self.preview_player = Some(clipper::PreviewPlayer::open(
             clip_path.clone(),
-            1600,
+            1280,
             eff_vol,
         ));
         cx.notify();
 
-        // Smooth 60fps UI frame pump (exits automatically when clip closes or switches)
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(16))
-                .await;
+        // Smooth 60fps UI frame pump with explicit GPU texture eviction & idle backoff
+        cx.spawn_in(window, async move |this, cx| {
+            let mut last_slider_sec = -1.0f64;
+            let mut active = true;
+            loop {
+                let tick_ms = if active { 16 } else { 33 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(tick_ms))
+                    .await;
 
-            let keep_going = this
-                .update_in(cx, |this, win, cx| {
-                    if this.preview_gen != gen_id || this.preview_player.is_none() {
-                        return false;
-                    }
-                    let mut dirty = false;
-                    if let Some(ref player) = this.preview_player {
-                        if let Some((sec, frame)) = player.take_latest_frame() {
-                            this.preview_image = frame.to_render_image();
-                            if !this.preview_dragging {
-                                this.playhead_sec = sec;
-                                this.slider_timeline.update(cx, |s, cx| {
-                                    s.set_value(SliderValue::Single(sec as f32), win, cx);
-                                });
-                            }
-                            if let Some(limit) = this.play_until_sec {
-                                if this.preview_playing && sec >= limit - 0.04 {
-                                    this.preview_playing = false;
-                                    this.play_until_sec = None;
-                                    player.set_playing(false);
+                let step = this
+                    .update_in(cx, |this, win, cx| {
+                        if this.preview_gen != gen_id || this.preview_player.is_none() {
+                            return None;
+                        }
+                        let mut dirty = false;
+                        if let Some(ref player) = this.preview_player {
+                            if let Some((sec, frame)) = player.take_latest_frame() {
+                                if let Some(new_img) = frame.into_render_image() {
+                                    if let Some(old_img) = this.preview_image.replace(new_img) {
+                                        let _ = win.drop_image(old_img);
+                                    }
                                 }
+                                if !this.preview_dragging {
+                                    this.playhead_sec = sec;
+                                    if (sec - last_slider_sec).abs() >= 0.05 {
+                                        last_slider_sec = sec;
+                                        this.slider_timeline.update(cx, |s, cx| {
+                                            s.set_value(SliderValue::Single(sec as f32), win, cx);
+                                        });
+                                    }
+                                }
+                                if let Some(limit) = this.play_until_sec {
+                                    if this.preview_playing && sec >= limit - 0.04 {
+                                        this.preview_playing = false;
+                                        this.play_until_sec = None;
+                                        player.set_playing(false);
+                                    }
+                                }
+                                dirty = true;
                             }
-                            dirty = true;
+                            if this.preview_playing && player.is_eof() {
+                                this.preview_playing = false;
+                                this.play_until_sec = None;
+                                dirty = true;
+                            }
                         }
-                        if this.preview_playing && player.is_eof() {
-                            this.preview_playing = false;
-                            this.play_until_sec = None;
-                            dirty = true;
+                        if dirty {
+                            cx.notify();
                         }
-                    }
-                    if dirty {
-                        cx.notify();
-                    }
-                    true
-                })
-                .unwrap_or(false);
+                        Some(this.preview_playing || this.preview_dragging || dirty)
+                    })
+                    .ok()
+                    .flatten();
 
-            if !keep_going {
-                break;
+                match step {
+                    Some(is_active) => active = is_active,
+                    None => break,
+                }
             }
         })
         .detach();
 
         // Stage 1: Probe duration immediately & update sliders; Stage 2: Extract R6 `.rec` kill highlights
-        self.clip_waveform.clear();
+        self.clip_waveform = Arc::new(Vec::new());
         self.waveform_loading = true;
         let path_wave = clip_path.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let wave = cx
-                .background_executor()
-                .spawn(async move { clipper::extract_audio_waveform(&path_wave, 1024) })
-                .await;
-            let _ = this.update_in(cx, |this, _win, cx| {
-                if this.preview_gen == gen_id {
-                    this.clip_waveform = wave;
-                    this.waveform_loading = false;
-                    cx.notify();
-                }
+        let (tx_wf, rx_wf) = std::sync::mpsc::channel::<Vec<f32>>();
+        let cancel_bg = wf_cancel.clone();
+        let _ = std::thread::Builder::new()
+            .name("vigil-waveform".into())
+            .spawn(move || {
+                let wave = clipper::extract_audio_waveform_cancellable(&path_wave, &cancel_bg);
+                let _ = tx_wf.send(wave);
             });
+        cx.spawn_in(window, async move |this, cx| loop {
+            if wf_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            match rx_wf.try_recv() {
+                Ok(wave) => {
+                    let _ = this.update_in(cx, |this, _win, cx| {
+                        if this.preview_gen == gen_id {
+                            this.clip_waveform = Arc::new(wave);
+                            this.waveform_loading = false;
+                            cx.notify();
+                        }
+                    });
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                }
+            }
         })
         .detach();
 
@@ -3648,12 +3870,38 @@ impl ClipLiteApp {
                 }
                 this.pending_delete_path = None;
                 if tab == NavTab::Clips {
-                    this.engine.refresh_recordings();
-                    this.recordings = this.engine.recordings();
-                    this.ensure_thumbnails_loaded(window, cx);
+                    let eng = this.engine.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let recs = cx
+                            .background_executor()
+                            .spawn(async move {
+                                eng.refresh_recordings();
+                                eng.recordings()
+                            })
+                            .await;
+                        let _ = this.update_in(cx, |this, win, cx| {
+                            this.recordings = recs;
+                            this.ensure_thumbnails_loaded(win, cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 } else if tab == NavTab::Games {
-                    this.engine.refresh_processes();
-                    this.processes = this.engine.processes();
+                    let eng = this.engine.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let procs = cx
+                            .background_executor()
+                            .spawn(async move {
+                                eng.refresh_processes();
+                                eng.processes()
+                            })
+                            .await;
+                        let _ = this.update_in(cx, |this, _win, cx| {
+                            this.processes = procs;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }
                 cx.notify();
             }))
@@ -3756,12 +4004,38 @@ impl ClipLiteApp {
                 }
                 this.pending_delete_path = None;
                 if tab == NavTab::Clips {
-                    this.engine.refresh_recordings();
-                    this.recordings = this.engine.recordings();
-                    this.ensure_thumbnails_loaded(window, cx);
+                    let eng = this.engine.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let recs = cx
+                            .background_executor()
+                            .spawn(async move {
+                                eng.refresh_recordings();
+                                eng.recordings()
+                            })
+                            .await;
+                        let _ = this.update_in(cx, |this, win, cx| {
+                            this.recordings = recs;
+                            this.ensure_thumbnails_loaded(win, cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 } else if tab == NavTab::Games {
-                    this.engine.refresh_processes();
-                    this.processes = this.engine.processes();
+                    let eng = this.engine.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let procs = cx
+                            .background_executor()
+                            .spawn(async move {
+                                eng.refresh_processes();
+                                eng.processes()
+                            })
+                            .await;
+                        let _ = this.update_in(cx, |this, _win, cx| {
+                            this.processes = procs;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }
                 cx.notify();
             }))
@@ -4682,9 +4956,10 @@ impl ClipLiteApp {
                                             Ok(()) => {
                                                 if deleting_selected {
                                                     this.selected_clip = None;
+                                                    this.waveform_cancel.store(true, std::sync::atomic::Ordering::Release);
                                                     this.preview_image = None;
                                                     this.clip_marks.clear();
-                                                    this.clip_waveform.clear();
+                                                    this.clip_waveform = Arc::new(Vec::new());
                                                     this.waveform_loading = false;
                                                     this.stitch_segments.clear();
                                                     this.last_share_url = None;
@@ -4988,9 +5263,10 @@ impl ClipLiteApp {
                                                 Ok(()) => {
                                                     if deleting_selected {
                                                         this.selected_clip = None;
+                                                        this.waveform_cancel.store(true, std::sync::atomic::Ordering::Release);
                                                         this.preview_image = None;
                                                         this.clip_marks.clear();
-                                                        this.clip_waveform.clear();
+                                                        this.clip_waveform = Arc::new(Vec::new());
                                                         this.waveform_loading = false;
                                                         this.stitch_segments.clear();
                                                         this.last_share_url = None;
@@ -8476,14 +8752,63 @@ impl ClipLiteApp {
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(
-                                        Button::new(("rec-p", idx))
-                                            .xsmall()
-                                            .label("录此窗口")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.record_window(&proc_rec, cx);
-                                            })),
-                                    ),
+                                    .child({
+                                        let is_starting_this = self.rec_transition
+                                            == Some(RecTransition::Starting)
+                                            && self.rec_transition_hwnd == Some(proc.hwnd);
+                                        let any_rec_busy = self.rec_transition.is_some();
+                                        div()
+                                            .relative()
+                                            .rounded(px(6.))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .when(is_starting_this, |el| el.opacity(0.28))
+                                                    .when(any_rec_busy && !is_starting_this, |el| {
+                                                        el.opacity(0.62)
+                                                    })
+                                                    .child(
+                                                        Button::new(("rec-p", idx))
+                                                            .xsmall()
+                                                            .label("录此窗口")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.record_window(
+                                                                        &proc_rec, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .when(is_starting_this, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(("rec-p-mask", idx))
+                                                        .occlude()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .rounded(px(6.))
+                                                        .bg(rgba(0x090b12c8))
+                                                        .border_1()
+                                                        .border_color(rgba(0xffffff38))
+                                                        .cursor_default()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .gap_1()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(rgb(0xffffff))
+                                                        .child(
+                                                            Spinner::new()
+                                                                .icon(IconName::LoaderCircle)
+                                                                .with_size(px(11.))
+                                                                .color(Hsla::from(rgb(0xffffff))),
+                                                        )
+                                                        .child("启动中"),
+                                                )
+                                            })
+                                    }),
                             )
                     })),
             )
@@ -11044,6 +11369,7 @@ impl Render for ClipLiteApp {
         let is_dark = cx.theme().mode.is_dark();
         let p = Palette::of(is_dark, &self.draft.theme_preset, &self.draft.accent_hex);
         let rec = self.snap.recording;
+        let rec_tx = self.rec_transition;
         let out_dir = self.snap.config.output_dir.clone();
         let fs_clip = if self.preview_fullscreen {
             self.selected_clip.clone()
@@ -11128,12 +11454,16 @@ impl Render for ClipLiteApp {
                         this.preview_playing = false;
                         this.preview_fullscreen = false;
                         this.preview_dragging = false;
+                        this.waveform_cancel
+                            .store(true, std::sync::atomic::Ordering::Release);
                         this.preview_player = None;
                         this.selected_clip = None;
-                        this.preview_image = None;
+                        if let Some(old) = this.preview_image.take() {
+                            let _ = window.drop_image(old);
+                        }
                         this.clip_marks.clear();
                         this.marks_loading = false;
-                        this.clip_waveform.clear();
+                        this.clip_waveform = Arc::new(Vec::new());
                         this.waveform_loading = false;
                         this.stitch_segments.clear();
                         this.last_trimmed_path = None;
@@ -11220,16 +11550,21 @@ impl Render for ClipLiteApp {
                                     )
                                     .child(
                                         div()
+                                            .id("bar-rec-status-pill")
                                             .h(px(26.))
                                             .px_2p5()
                                             .rounded_full()
-                                            .bg(if rec {
+                                            .bg(if rec_tx.is_some() {
+                                                hsla(38.0 / 360.0, 0.92, 0.50, 0.14)
+                                            } else if rec {
                                                 hsla(0.0, 0.85, 0.55, 0.16)
                                             } else {
                                                 Hsla::from(p.pill_bg)
                                             })
                                             .border_1()
-                                            .border_color(if rec {
+                                            .border_color(if rec_tx.is_some() {
+                                                p.amber
+                                            } else if rec {
                                                 p.danger
                                             } else {
                                                 p.border
@@ -11238,21 +11573,37 @@ impl Render for ClipLiteApp {
                                             .items_center()
                                             .gap_1p5()
                                             .text_xs()
-                                            .child(div().size(px(6.5)).rounded_full().bg(if rec {
-                                                p.danger
+                                            .child(if rec_tx.is_some() {
+                                                Spinner::new()
+                                                    .icon(IconName::LoaderCircle)
+                                                    .with_size(px(11.))
+                                                    .color(Hsla::from(p.amber))
+                                                    .into_any_element()
                                             } else {
-                                                p.success
-                                            }))
+                                                div()
+                                                    .size(px(6.5))
+                                                    .rounded_full()
+                                                    .bg(if rec { p.danger } else { p.success })
+                                                    .into_any_element()
+                                            })
                                             .child(
                                                 div()
                                                     .font_semibold()
-                                                    .text_color(if rec {
+                                                    .text_color(if rec_tx.is_some() {
+                                                        p.amber
+                                                    } else if rec {
                                                         p.danger
                                                     } else {
                                                         p.text_secondary
                                                     })
-                                                    .child(if rec {
-                                                        format!(
+                                                    .child(match rec_tx {
+                                                        Some(RecTransition::Starting) => {
+                                                            "正在初始化录制...".to_string()
+                                                        }
+                                                        Some(RecTransition::Stopping) => {
+                                                            "正在封口 MP4...".to_string()
+                                                        }
+                                                        None if rec => format!(
                                                             "REC {} · {} · {} FPS",
                                                             format_duration(self.snap.elapsed_sec),
                                                             if self.snap.active_game.is_empty() {
@@ -11261,11 +11612,11 @@ impl Render for ClipLiteApp {
                                                                 self.snap.active_game.as_str()
                                                             },
                                                             self.snap.fps
-                                                        )
-                                                    } else if self.snap.config.auto_record {
-                                                        "智能对局监测待命".to_string()
-                                                    } else {
-                                                        "手动录制模式".to_string()
+                                                        ),
+                                                        None if self.snap.config.auto_record => {
+                                                            "智能对局监测待命".to_string()
+                                                        }
+                                                        None => "手动录制模式".to_string(),
                                                     }),
                                             ),
                                     ),
@@ -11304,35 +11655,84 @@ impl Render for ClipLiteApp {
                                                 }
                                             })),
                                     )
-                                    .child(
+                                    .child({
+                                        let busy = rec_tx.is_some();
+                                        let btn_bg = if rec { p.danger } else { p.accent };
+                                        let base_label = if rec { "停止录制" } else { "开始录制" };
                                         div()
                                             .id("bar-toggle-rec")
                                             .occlude()
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.88))
+                                            .relative()
+                                            .overflow_hidden()
                                             .h(px(26.))
+                                            .min_w(px(94.))
                                             .px_3()
                                             .rounded_full()
-                                            .bg(if rec { p.danger } else { p.accent })
+                                            .bg(btn_bg)
+                                            .when(busy, |el| el.cursor_default())
+                                            .when(!busy, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.opacity(0.88))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_recording(cx);
+                                                    }))
+                                            })
                                             .flex()
                                             .items_center()
-                                            .gap_1p5()
+                                            .justify_center()
                                             .text_xs()
                                             .font_semibold()
                                             .text_color(rgb(0xffffff))
                                             .child(
-                                                Icon::new(if rec {
-                                                    IconName::Square
-                                                } else {
-                                                    IconName::Play
-                                                })
-                                                .size(px(11.)),
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_1p5()
+                                                    .when(busy, |el| el.opacity(0.26))
+                                                    .child(
+                                                        Icon::new(if rec {
+                                                            IconName::Square
+                                                        } else {
+                                                            IconName::Play
+                                                        })
+                                                        .size(px(11.)),
+                                                    )
+                                                    .child(base_label),
                                             )
-                                            .child(if rec { "停止录制" } else { "开始录制" })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_recording(cx);
-                                            })),
-                                    ),
+                                            .when_some(rec_tx, |el, tx_kind| {
+                                                let mask_label = match tx_kind {
+                                                    RecTransition::Starting => "启动中",
+                                                    RecTransition::Stopping => "封口中",
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .id("bar-toggle-rec-mask")
+                                                        .occlude()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .rounded_full()
+                                                        .bg(rgba(0x090b12c4))
+                                                        .border_1()
+                                                        .border_color(rgba(0xffffff3d))
+                                                        .cursor_default()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .gap_1p5()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(rgb(0xffffff))
+                                                        .child(
+                                                            Spinner::new()
+                                                                .icon(IconName::LoaderCircle)
+                                                                .with_size(px(12.5))
+                                                                .color(Hsla::from(rgb(0xffffff))),
+                                                        )
+                                                        .child(mask_label),
+                                                )
+                                            })
+                                    }),
                             ),
                     ),
             )
@@ -11670,18 +12070,30 @@ impl Render for ClipLiteApp {
                             .gap_3()
                             .child(
                                 div()
+                                    .id("footer-rec-status")
                                     .flex()
                                     .items_center()
                                     .gap_1p5()
-                                    .child(div().size(px(6.)).rounded_full().bg(if rec {
-                                        p.danger
+                                    .child(if rec_tx.is_some() {
+                                        Spinner::new()
+                                            .icon(IconName::LoaderCircle)
+                                            .with_size(px(10.))
+                                            .color(Hsla::from(p.amber))
+                                            .into_any_element()
                                     } else {
-                                        p.accent
-                                    }))
-                                    .child(if rec {
-                                        format!("录制中 {}", format_duration(self.snap.elapsed_sec))
-                                    } else {
-                                        "每 1 秒刷新".into()
+                                        div()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .bg(if rec { p.danger } else { p.accent })
+                                            .into_any_element()
+                                    })
+                                    .child(match rec_tx {
+                                        Some(RecTransition::Starting) => "正在启动录制...".into(),
+                                        Some(RecTransition::Stopping) => "正在封口 MP4...".into(),
+                                        None if rec => {
+                                            format!("录制中 {}", format_duration(self.snap.elapsed_sec))
+                                        }
+                                        None => "每 1 秒刷新".into(),
                                     }),
                             )
                             .child(

@@ -1,34 +1,42 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gpui_kit::RenderImage;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread,
+};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
     MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
 };
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
-    MFSampleExtension_CleanPoint,
-    MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MFVideoFormat_H264,
-    MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    ICodecAPI, IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager, IMFMediaType, IMFSample,
+    IMFSinkWriter, IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255,
+    MFNominalRange_16_235, MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET,
+    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
     MFVideoTransFunc_709, MFVideoTransFunc_sRGB, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -41,9 +49,14 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread, INFINITE,
+    SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_ABOVE_NORMAL,
+    THREAD_PRIORITY_BELOW_NORMAL, TIMER_ALL_ACCESS, WaitForSingleObject,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::DROPFILES;
-use windows::core::{GUID, HSTRING, Interface};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
 const CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE: GUID =
     GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
@@ -413,8 +426,16 @@ pub struct DecodedFrame {
 }
 
 impl DecodedFrame {
+    #[allow(dead_code)]
     pub fn to_render_image(&self) -> Option<Arc<RenderImage>> {
         let img = image::RgbaImage::from_raw(self.width, self.height, self.bgra.clone())?;
+        let frame = image::Frame::new(img);
+        Some(Arc::new(RenderImage::new(vec![frame])))
+    }
+
+    /// Zero-copy conversion consuming `self.bgra` (avoids cloning multi-MB frames on the UI thread).
+    pub fn into_render_image(self) -> Option<Arc<RenderImage>> {
+        let img = image::RgbaImage::from_raw(self.width, self.height, self.bgra)?;
         let frame = image::Frame::new(img);
         Some(Arc::new(RenderImage::new(vec![frame])))
     }
@@ -654,16 +675,24 @@ fn sample_to_decoded_frame(
         let mut pitch = 0i32;
         unsafe { buf2d.Lock2D(&mut ptr, &mut pitch) }
             .map_err(|e| format!("Lock2D 失败: {e}"))?;
-        downscale_bgra(ptr, pitch, src_w, src_h, &mut out, dst_w, dst_h);
+        // Per MF IMF2DBuffer::Lock2D contract, `ptr` always points to logical row 0 even if `pitch < 0`.
+        downscale_bgra_scan0(ptr, pitch as isize, src_w, src_h, &mut out, dst_w, dst_h);
         let _ = unsafe { buf2d.Unlock2D() };
     } else {
         let mut ptr = std::ptr::null_mut();
         let mut cur_len = 0u32;
         unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }
             .map_err(|e| format!("Lock 缓冲失败: {e}"))?;
-        let needed = (src_w * src_h * 4) as u32;
-        if cur_len >= needed {
-            downscale_bgra(ptr, default_stride, src_w, src_h, &mut out, dst_w, dst_h);
+        let stride = default_stride as isize;
+        let abs_stride = stride.unsigned_abs();
+        let needed = abs_stride.saturating_mul(src_h as usize);
+        if (cur_len as usize) >= needed && !ptr.is_null() {
+            let scan0 = if stride < 0 {
+                unsafe { ptr.add((src_h as usize - 1) * abs_stride) }
+            } else {
+                ptr
+            };
+            downscale_bgra_scan0(scan0, stride, src_w, src_h, &mut out, dst_w, dst_h);
         }
         let _ = unsafe { buf.Unlock() };
     }
@@ -675,23 +704,104 @@ fn sample_to_decoded_frame(
     })
 }
 
-/// Persistent single-reader hardware-accelerated preview decoder.
-/// Keeps one `IMFSourceReader` open per selected clip so playback runs sequentially at ~30fps
-/// without re-opening the MP4 file on every frame, and rapid slider scrubbing coalesces seeks.
+/// Sub-millisecond Windows waitable timer (~0.5ms resolution, 0% CPU while sleeping).
+/// Prevents Windows' default 15.6ms `thread::sleep`/`Condvar::wait_timeout` granularity from
+/// starving WASAPI refill ticks or causing uneven 60fps video pacing.
+struct PreviewHighResTimer {
+    handle: Option<HANDLE>,
+}
+
+impl PreviewHighResTimer {
+    fn new() -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+        };
+        Self { handle }
+    }
+
+    fn sleep_for(&self, dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
+        if let Some(h) = self.handle {
+            let hns = -((dur.as_nanos() / 100).max(1) as i64);
+            if unsafe { SetWaitableTimer(h, &hns, 0, None, None, false) }.is_ok() {
+                unsafe {
+                    let _ = WaitForSingleObject(h, INFINITE);
+                }
+                return;
+            }
+        }
+        thread::sleep(dur);
+    }
+}
+
+impl Drop for PreviewHighResTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// Decoupled dual-thread hardware-accelerated preview player.
+///
+/// Audio runs on its own elevated-priority `IMFSourceReader` + WASAPI render thread with a 300ms
+/// ring buffer and 150ms pre-buffer before `IAudioClient::Start()`, completely immune to 2K/4K
+/// video decode latency, CPU downscaling, or MP4 A/V chunk interleaving. Video runs on a separate
+/// video-only `IMFSourceReader` thread locked strictly to the live WASAPI audio master clock.
 pub struct PreviewPlayer {
     shared: Arc<PreviewShared>,
-    handle: Option<JoinHandle<()>>,
+    video_handle: Option<JoinHandle<()>>,
+    audio_handle: Option<JoinHandle<()>>,
+}
+
+struct AudioClock {
+    active: bool,
+    epoch: u64,
+    /// Media timestamp (seconds) currently reaching the speaker output at `updated_at`.
+    sec: f64,
+    updated_at: Instant,
+}
+
+struct PlaybackControl {
+    playing: bool,
+    /// Monotonic epoch bumped on play start/resume or seek-while-playing so audio & video realign.
+    play_epoch: u64,
+    /// Target start timestamp for the audio thread when starting `play_epoch`.
+    audio_start_sec: f64,
+    /// Pending video seek `(target_sec, fast_keyframe)`. Newer requests overwrite older ones.
+    seek_req: Option<(f64, bool)>,
+    /// True while video is seeking to a new target; audio pre-buffers immediately and starts
+    /// WASAPI the instant video lands on the seek frame (zero startup A/V skew).
+    video_seeking: bool,
+    /// Monotonic seek counter so in-flight video seeks abort immediately on rapid scrubbing.
+    seek_seq: u64,
+    /// Last known playback/displayed media position so pause -> resume stays exact.
+    position_sec: f64,
 }
 
 struct PreviewShared {
-    playing: AtomicBool,
     stop: AtomicBool,
     eof: AtomicBool,
     /// Playback volume stored as `f32::to_bits()` in `0.0..=1.5`.
     volume_bits: AtomicU32,
-    /// Pending seek `(target_sec, fast_keyframe)`. Newer requests overwrite older ones.
-    seek_req: Mutex<Option<(f64, bool)>>,
+    /// Diagnostic counters for automated underrun & buffer-health verification.
+    audio_underruns: AtomicU64,
+    audio_min_pad_frames: AtomicU32,
+    audio_max_pad_frames: AtomicU32,
+    audio_writes: AtomicU64,
+    ctrl: Mutex<PlaybackControl>,
     wake: Condvar,
+    audio_clock: Mutex<AudioClock>,
     /// Single-slot mailbox holding only the newest decoded `(timestamp_sec, frame)`.
     latest_frame: Mutex<Option<(f64, DecodedFrame)>>,
 }
@@ -699,20 +809,50 @@ struct PreviewShared {
 impl PreviewPlayer {
     pub fn open(path: String, max_w: u32, initial_volume: f32) -> Self {
         let shared = Arc::new(PreviewShared {
-            playing: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             eof: AtomicBool::new(false),
             volume_bits: AtomicU32::new(initial_volume.clamp(0.0, 1.5).to_bits()),
-            seek_req: Mutex::new(Some((0.0, true))),
+            audio_underruns: AtomicU64::new(0),
+            audio_min_pad_frames: AtomicU32::new(u32::MAX),
+            audio_max_pad_frames: AtomicU32::new(0),
+            audio_writes: AtomicU64::new(0),
+            ctrl: Mutex::new(PlaybackControl {
+                playing: false,
+                play_epoch: 0,
+                audio_start_sec: 0.0,
+                seek_req: Some((0.0, true)),
+                video_seeking: true,
+                seek_seq: 1,
+                position_sec: 0.0,
+            }),
             wake: Condvar::new(),
+            audio_clock: Mutex::new(AudioClock {
+                active: false,
+                epoch: 0,
+                sec: 0.0,
+                updated_at: Instant::now(),
+            }),
             latest_frame: Mutex::new(None),
         });
-        let s = shared.clone();
-        let handle = thread::Builder::new()
-            .name("vigil-preview".into())
-            .spawn(move || preview_worker(path, max_w, s))
+
+        let sv = shared.clone();
+        let pv = path.clone();
+        let video_handle = thread::Builder::new()
+            .name("vigil-preview-video".into())
+            .spawn(move || video_preview_worker(pv, max_w, sv))
             .ok();
-        Self { shared, handle }
+
+        let sa = shared.clone();
+        let audio_handle = thread::Builder::new()
+            .name("vigil-preview-audio".into())
+            .spawn(move || audio_preview_worker(path, sa))
+            .ok();
+
+        Self {
+            shared,
+            video_handle,
+            audio_handle,
+        }
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -722,9 +862,17 @@ impl PreviewPlayer {
     }
 
     pub fn seek(&self, sec: f64, fast_keyframe: bool) {
+        let clamped = sec.max(0.0);
         self.shared.eof.store(false, Ordering::Release);
-        if let Ok(mut g) = self.shared.seek_req.lock() {
-            *g = Some((sec.max(0.0), fast_keyframe));
+        if let Ok(mut g) = self.shared.ctrl.lock() {
+            g.seek_seq = g.seek_seq.wrapping_add(1);
+            g.seek_req = Some((clamped, fast_keyframe));
+            g.video_seeking = true;
+            g.position_sec = clamped;
+            if g.playing {
+                g.play_epoch = g.play_epoch.wrapping_add(1);
+                g.audio_start_sec = clamped;
+            }
             self.shared.wake.notify_all();
         }
     }
@@ -733,8 +881,24 @@ impl PreviewPlayer {
         if playing {
             self.shared.eof.store(false, Ordering::Release);
         }
-        self.shared.playing.store(playing, Ordering::Release);
-        self.shared.wake.notify_all();
+        if let Ok(mut g) = self.shared.ctrl.lock() {
+            if playing && !g.playing {
+                g.playing = true;
+                g.play_epoch = g.play_epoch.wrapping_add(1);
+                g.audio_start_sec = g.seek_req.map(|(t, _)| t).unwrap_or(g.position_sec).max(0.0);
+            } else if !playing && g.playing {
+                g.playing = false;
+                if g.seek_req.is_none() {
+                    if let Ok(clk) = self.shared.audio_clock.lock() {
+                        if clk.active && clk.epoch == g.play_epoch {
+                            let est = clk.sec + clk.updated_at.elapsed().as_secs_f64().min(0.04);
+                            g.position_sec = est.max(0.0);
+                        }
+                    }
+                }
+            }
+            self.shared.wake.notify_all();
+        }
     }
 
     pub fn is_eof(&self) -> bool {
@@ -749,31 +913,79 @@ impl PreviewPlayer {
 impl Drop for PreviewPlayer {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        self.shared.playing.store(false, Ordering::Release);
-        self.shared.wake.notify_all();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Ok(mut g) = self.shared.ctrl.lock() {
+            g.playing = false;
+            g.video_seeking = false;
+            self.shared.wake.notify_all();
+        }
+        // Never block the main GPUI UI thread waiting for Media Foundation / WASAPI COM teardown
+        // (which can stall for seconds during a deep seek or GPU driver flush -> Windows "Not Responding").
+        let audio_h = self.audio_handle.take();
+        let video_h = self.video_handle.take();
+        if audio_h.is_some() || video_h.is_some() {
+            let _ = thread::Builder::new()
+                .name("vigil-preview-reaper".into())
+                .spawn(move || {
+                    if let Some(h) = audio_h {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = video_h {
+                        let _ = h.join();
+                    }
+                });
         }
     }
 }
 
-/// Lightweight WASAPI 48kHz stereo 16-bit PCM speaker output for synchronized clip preview audio.
+/// Gentle soft-knee limiter above ~92% full scale so volume boosts (>100%) never hard-clip/buzz.
+#[inline]
+fn soft_limit_preview_sample(val: f32) -> i16 {
+    const KNEE: f32 = 30_000.0;
+    const LIMIT: f32 = 32_767.0;
+    const HEADROOM: f32 = LIMIT - KNEE;
+    let abs = val.abs();
+    let shaped = if abs <= KNEE {
+        val
+    } else {
+        let excess = abs - KNEE;
+        let compressed = KNEE + HEADROOM * (excess / (excess + HEADROOM));
+        compressed.copysign(val)
+    };
+    shaped.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewAudioFormat {
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    block_align: u16,
+}
+
+/// Dedicated WASAPI shared-mode PCM render output with deep pre-buffering, smooth gain ramping,
+/// click-free fade-in, soft limiting, and device-invalidation detection.
 struct WasapiPreviewAudio {
     client: IAudioClient,
     render: IAudioRenderClient,
     buffer_frames: u32,
+    sample_rate: u32,
+    channels: u16,
     running: bool,
+    frames_written: u64,
+    current_gain: f32,
+    fade_in_remaining: u32,
+    fade_in_total: u32,
 }
 
 impl WasapiPreviewAudio {
-    fn open() -> Option<Self> {
+    fn open(sample_rate: u32, channels: u16) -> Option<Self> {
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
         let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
 
-        let channels: u16 = 2;
-        let sample_rate: u32 = 48_000;
+        let channels = channels.clamp(1, 8);
+        let sample_rate = sample_rate.clamp(8_000, 192_000);
         let bits: u16 = 16;
         let block_align = channels * (bits / 8);
         let format = WAVEFORMATEX {
@@ -788,28 +1000,59 @@ impl WasapiPreviewAudio {
 
         let flags =
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        // 220ms render buffer for stutter-free playback
+        // 300ms render ring buffer so scheduler jitter or game load can never cause underruns
         unsafe {
             client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_200_000, 0, &format, None)
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 3_000_000, 0, &format, None)
                 .ok()?;
         }
         let buffer_frames = unsafe { client.GetBufferSize() }.ok()?;
+        if buffer_frames == 0 {
+            return None;
+        }
         let render: IAudioRenderClient = unsafe { client.GetService() }.ok()?;
+        let fade_total = (sample_rate / 200).max(1); // 5ms click-free fade-in
         Some(Self {
             client,
             render,
             buffer_frames,
+            sample_rate,
+            channels,
             running: false,
+            frames_written: 0,
+            current_gain: 1.0,
+            fade_in_remaining: fade_total,
+            fade_in_total: fade_total,
         })
     }
 
-    fn ensure_started(&mut self) {
+    fn current_padding(&self) -> Result<u32, i32> {
+        unsafe { self.client.GetCurrentPadding() }.map_err(|e| e.code().0)
+    }
+
+    fn start(&mut self) -> Result<(), i32> {
         if !self.running {
-            if unsafe { self.client.Start() }.is_ok() {
-                self.running = true;
-            }
+            unsafe { self.client.Start() }.map_err(|e| e.code().0)?;
+            self.running = true;
         }
+        Ok(())
+    }
+
+    fn reset_stream(&mut self, initial_gain: f32) {
+        if self.running {
+            let _ = unsafe { self.client.Stop() };
+            self.running = false;
+        }
+        let _ = unsafe { self.client.Reset() };
+        self.frames_written = 0;
+        self.current_gain = initial_gain.clamp(0.0, 1.5);
+        self.fade_in_total = (self.sample_rate / 200).max(1); // 5ms
+        self.fade_in_remaining = self.fade_in_total;
+    }
+
+    fn trigger_recovery_fade(&mut self) {
+        self.fade_in_total = (self.sample_rate / 500).max(1); // 2ms
+        self.fade_in_remaining = self.fade_in_total;
     }
 
     fn flush_stop(&mut self) {
@@ -818,56 +1061,75 @@ impl WasapiPreviewAudio {
             let _ = unsafe { self.client.Reset() };
             self.running = false;
         }
+        self.frames_written = 0;
     }
 
-    fn write_pcm(
+    /// Write up to `max_frames` interleaved `i16` frames from `fifo` into the WASAPI buffer.
+    /// Applies smooth per-frame volume ramping, start fade-in, and soft-knee limiting.
+    fn write_from_fifo(
         &mut self,
-        pcm_bytes: &[u8],
-        shared: &PreviewShared,
-    ) {
-        let total_frames = pcm_bytes.len() / 4; // stereo 16-bit = 4 bytes/frame
-        if total_frames == 0 {
-            return;
+        fifo: &mut VecDeque<i16>,
+        max_frames: usize,
+        target_gain: f32,
+    ) -> Result<usize, i32> {
+        let ch = self.channels as usize;
+        let fifo_frames = fifo.len() / ch;
+        if max_frames == 0 || fifo_frames == 0 {
+            return Ok(0);
         }
-        self.ensure_started();
+        let padding = self.current_padding()?;
+        let avail = self.buffer_frames.saturating_sub(padding) as usize;
+        let to_write = avail.min(max_frames).min(fifo_frames);
+        if to_write == 0 {
+            return Ok(0);
+        }
 
-        let mut frame_off = 0usize;
-        while frame_off < total_frames {
-            if shared.stop.load(Ordering::Acquire)
-                || !shared.playing.load(Ordering::Acquire)
-                || shared.seek_req.lock().map(|g| g.is_some()).unwrap_or(false)
-            {
-                break;
+        let dst_ptr = unsafe { self.render.GetBuffer(to_write as u32) }.map_err(|e| e.code().0)?;
+        let dst_samples =
+            unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut i16, to_write * ch) };
+
+        let target_gain = target_gain.clamp(0.0, 1.5);
+        // ~10ms linear volume ramp prevents zipper noise or pops when dragging the volume slider
+        let ramp_step = 1.0f32 / ((self.sample_rate as f32) * 0.010).max(1.0);
+        let fade_total_f = self.fade_in_total.max(1) as f32;
+
+        for f in 0..to_write {
+            let diff = target_gain - self.current_gain;
+            if diff.abs() <= ramp_step {
+                self.current_gain = target_gain;
+            } else {
+                self.current_gain += ramp_step.copysign(diff);
             }
-            let padding = unsafe { self.client.GetCurrentPadding() }.unwrap_or(self.buffer_frames);
-            let avail = self.buffer_frames.saturating_sub(padding) as usize;
-            if avail == 0 {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            let chunk = avail.min(total_frames - frame_off);
-            let Ok(dst_ptr) = (unsafe { self.render.GetBuffer(chunk as u32) }) else {
-                break;
+
+            let eff_gain = if self.fade_in_remaining > 0 {
+                let done = self.fade_in_total.saturating_sub(self.fade_in_remaining);
+                self.fade_in_remaining -= 1;
+                self.current_gain * ((done as f32) / fade_total_f)
+            } else {
+                self.current_gain
             };
-            let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
-            let dst_samples =
-                unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut i16, chunk * 2) };
-            let src_slice = &pcm_bytes[frame_off * 4..(frame_off + chunk) * 4];
-            if vol <= 0.001 {
-                dst_samples.fill(0);
-            } else if (vol - 1.0).abs() <= 0.005 {
-                for (i, ch) in src_slice.chunks_exact(2).enumerate() {
-                    dst_samples[i] = i16::from_le_bytes([ch[0], ch[1]]);
+
+            let base = f * ch;
+            if eff_gain <= 0.0005 {
+                for c in 0..ch {
+                    let _ = fifo.pop_front();
+                    dst_samples[base + c] = 0;
+                }
+            } else if (eff_gain - 1.0).abs() <= 0.001 {
+                for c in 0..ch {
+                    dst_samples[base + c] = fifo.pop_front().unwrap_or(0);
                 }
             } else {
-                for (i, ch) in src_slice.chunks_exact(2).enumerate() {
-                    let s = i16::from_le_bytes([ch[0], ch[1]]) as f32 * vol;
-                    dst_samples[i] = s.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                for c in 0..ch {
+                    let raw = fifo.pop_front().unwrap_or(0) as f32;
+                    dst_samples[base + c] = soft_limit_preview_sample(raw * eff_gain);
                 }
             }
-            let _ = unsafe { self.render.ReleaseBuffer(chunk as u32, 0) };
-            frame_off += chunk;
         }
+
+        unsafe { self.render.ReleaseBuffer(to_write as u32, 0) }.map_err(|e| e.code().0)?;
+        self.frames_written = self.frames_written.saturating_add(to_write as u64);
+        Ok(to_write)
     }
 }
 
@@ -877,16 +1139,106 @@ impl Drop for WasapiPreviewAudio {
     }
 }
 
-fn open_av_preview_reader(
+fn read_audio_format(reader: &IMFSourceReader, a_idx: u32) -> Option<PreviewAudioFormat> {
+    let mt = unsafe { reader.GetCurrentMediaType(a_idx) }.ok()?;
+    let sample_rate = unsafe { mt.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.ok()?;
+    let channels = unsafe { mt.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.ok()? as u16;
+    let bits_per_sample = unsafe { mt.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE) }.ok()? as u16;
+    let block_align = unsafe { mt.GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT) }
+        .ok()
+        .map(|v| v as u16)
+        .unwrap_or_else(|| channels.saturating_mul(bits_per_sample / 8));
+    if sample_rate == 0 || channels == 0 || bits_per_sample != 16 || block_align == 0 {
+        return None;
+    }
+    Some(PreviewAudioFormat {
+        sample_rate,
+        channels,
+        bits_per_sample,
+        block_align,
+    })
+}
+
+fn read_video_geometry(reader: &IMFSourceReader, v_idx: u32) -> Option<(u32, u32, i32)> {
+    let cur_type: IMFMediaType = unsafe { reader.GetCurrentMediaType(v_idx) }.ok()?;
+    let packed = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()?;
+    let w = ((packed >> 32) as u32).max(2);
+    let h = ((packed & 0xFFFF_FFFF) as u32).max(2);
+    let stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+        .map(|v| v as i32)
+        .unwrap_or((w * 4) as i32);
+    Some((w, h, stride))
+}
+
+/// Holds the video `IMFSourceReader` plus its optional D3D11 device & DXGI device manager.
+/// Field declaration order guarantees `reader` drops BEFORE `_dxgi_mgr` and `_d3d_dev`.
+struct VideoPreviewReader {
+    reader: IMFSourceReader,
+    _dxgi_mgr: Option<IMFDXGIDeviceManager>,
+    _d3d_dev: Option<ID3D11Device>,
+    src_w: u32,
+    src_h: u32,
+    stride: i32,
+    v_stream: u32,
+}
+
+fn open_video_preview_reader_inner(
     path: &str,
-) -> Result<(IMFSourceReader, u32, u32, i32, u32, Option<u32>), String> {
+    use_d3d11: bool,
+) -> Result<VideoPreviewReader, String> {
+    let (d3d_dev, dxgi_mgr) = if use_d3d11 {
+        let mut dev: Option<ID3D11Device> = None;
+        let fls = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let created = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&fls),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+        };
+        if created.is_err() {
+            return Err("D3D11CreateDevice 失败".to_string());
+        }
+        let dev = dev.ok_or_else(|| "D3D11Device 为空".to_string())?;
+        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        let mut reset_token = 0u32;
+        let mut mgr: Option<IMFDXGIDeviceManager> = None;
+        unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr) }
+            .map_err(|e| format!("创建 DXGI Manager 失败: {e}"))?;
+        let mgr = mgr.ok_or_else(|| "DXGI Manager 为空".to_string())?;
+        unsafe { mgr.ResetDevice(&dev, reset_token) }
+            .map_err(|e| format!("绑定 D3D11 到 DXGI Manager 失败: {e}"))?;
+        (Some(dev), Some(mgr))
+    } else {
+        (None, None)
+    };
+
     let mut attrs: Option<IMFAttributes> = None;
-    unsafe { MFCreateAttributes(&mut attrs, 2) }.map_err(|e| format!("创建属性失败: {e}"))?;
+    unsafe { MFCreateAttributes(&mut attrs, 4) }.map_err(|e| format!("创建属性失败: {e}"))?;
     let attrs = attrs.ok_or_else(|| "MF 属性为空".to_string())?;
     unsafe {
-        attrs
-            .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
-            .map_err(|e| format!("启用视频解码处理失败: {e}"))?;
+        if let Some(ref mgr) = dxgi_mgr {
+            attrs
+                .SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
+                .map_err(|e| format!("启用硬件高级视频处理失败: {e}"))?;
+            attrs
+                .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, mgr)
+                .map_err(|e| format!("绑定 D3D Manager 失败: {e}"))?;
+        } else {
+            attrs
+                .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+                .map_err(|e| format!("启用视频解码处理失败: {e}"))?;
+        }
         let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
     }
 
@@ -898,20 +1250,16 @@ fn open_av_preview_reader(
         let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
     }
 
-    // Resolve actual stream indices for video & optional audio
     let mut video_idx: Option<u32> = None;
-    let mut audio_idx: Option<u32> = None;
     for i in 0u32..8 {
         let Ok(mt) = (unsafe { reader.GetNativeMediaType(i, 0) }) else {
             break;
         };
-        let Ok(major) = (unsafe { mt.GetGUID(&MF_MT_MAJOR_TYPE) }) else {
-            continue;
-        };
-        if major == MFMediaType_Video && video_idx.is_none() {
-            video_idx = Some(i);
-        } else if major == MFMediaType_Audio && audio_idx.is_none() {
-            audio_idx = Some(i);
+        if let Ok(major) = unsafe { mt.GetGUID(&MF_MT_MAJOR_TYPE) } {
+            if major == MFMediaType_Video {
+                video_idx = Some(i);
+                break;
+            }
         }
     }
 
@@ -933,92 +1281,558 @@ fn open_av_preview_reader(
             .map_err(|e| format!("切换 RGB32 解码流失败: {e}"))?;
     }
 
-    // Configure optional audio stream to 48kHz stereo 16-bit PCM for WASAPI playback
-    let mut enabled_audio = None;
-    if let Some(a_idx) = audio_idx {
-        if let Ok(pcm_type) = unsafe { MFCreateMediaType() } {
-            let block_align: u32 = 4; // 2ch * 16bit
-            let ok = unsafe {
-                pcm_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_ok()
-                    && pcm_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).is_ok()
-                    && pcm_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).is_ok()
-                    && pcm_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000).is_ok()
-                    && pcm_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).is_ok()
-                    && pcm_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align).is_ok()
-                    && pcm_type
-                        .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * block_align)
-                        .is_ok()
-                    && reader.SetStreamSelection(a_idx, true).is_ok()
-                    && reader.SetCurrentMediaType(a_idx, None, &pcm_type).is_ok()
-            };
-            if ok {
-                enabled_audio = Some(a_idx);
-            } else {
-                unsafe {
-                    let _ = reader.SetStreamSelection(a_idx, false);
-                }
+    let (src_w, src_h, stride) = read_video_geometry(&reader, v_idx)
+        .ok_or_else(|| "读取当前视频尺寸失败".to_string())?;
+    Ok(VideoPreviewReader {
+        reader,
+        _dxgi_mgr: dxgi_mgr,
+        _d3d_dev: d3d_dev,
+        src_w,
+        src_h,
+        stride,
+        v_stream: v_idx,
+    })
+}
+
+fn open_video_preview_reader(path: &str) -> Result<VideoPreviewReader, String> {
+    // Prefer D3D11 DXVA2/Advanced Video Processing (~5.5x faster GPU HEVC/H.264 decode + NV12->RGB32),
+    // falling back seamlessly to CPU Video Processing if D3D11/AdvVP is unavailable.
+    open_video_preview_reader_inner(path, true)
+        .or_else(|_| open_video_preview_reader_inner(path, false))
+}
+
+fn open_audio_preview_reader(path: &str) -> Option<(IMFSourceReader, u32, PreviewAudioFormat)> {
+    let url = HSTRING::from(path);
+    let reader: IMFSourceReader = unsafe { MFCreateSourceReaderFromURL(&url, None) }.ok()?;
+
+    unsafe {
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+    }
+
+    let mut audio_idx: Option<u32> = None;
+    let mut native_sr = 48_000u32;
+    let mut native_ch = 2u32;
+    for i in 0u32..8 {
+        let Ok(mt) = (unsafe { reader.GetNativeMediaType(i, 0) }) else {
+            break;
+        };
+        if let Ok(major) = unsafe { mt.GetGUID(&MF_MT_MAJOR_TYPE) } {
+            if major == MFMediaType_Audio {
+                audio_idx = Some(i);
+                native_sr = unsafe { mt.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }
+                    .unwrap_or(48_000)
+                    .clamp(8_000, 192_000);
+                native_ch = unsafe { mt.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }
+                    .unwrap_or(2)
+                    .clamp(1, 2);
+                break;
             }
         }
     }
 
-    let cur_type: IMFMediaType = unsafe { reader.GetCurrentMediaType(v_idx) }
-        .map_err(|e| format!("读取当前视频尺寸失败: {e}"))?;
-    let packed = unsafe { cur_type.GetUINT64(&MF_MT_FRAME_SIZE) }
-        .map_err(|e| format!("读取分辨率失败: {e}"))?;
-    let w = (packed >> 32) as u32;
-    let h = (packed & 0xFFFF_FFFF) as u32;
-    let stride = unsafe { cur_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
-        .map(|v| v as i32)
-        .unwrap_or((w * 4) as i32);
+    let a_idx = audio_idx?;
+    unsafe {
+        reader.SetStreamSelection(a_idx, true).ok()?;
+    }
 
-    Ok((reader, w.max(2), h.max(2), stride, v_idx, enabled_audio))
+    // Try 48kHz stereo 16-bit PCM first, then native sample rate/channels 16-bit PCM,
+    // and finally minimal PCM subtype so any valid AAC/MP3/PCM MP4 decodes cleanly.
+    let mut configured = false;
+    for &(sr, ch) in &[(48_000u32, 2u32), (native_sr, native_ch)] {
+        if let Ok(pcm) = unsafe { MFCreateMediaType() } {
+            let ba = ch * 2;
+            let ok = unsafe {
+                pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_ok()
+                    && pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).is_ok()
+                    && pcm.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch).is_ok()
+                    && pcm.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sr).is_ok()
+                    && pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).is_ok()
+                    && pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, ba).is_ok()
+                    && pcm.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sr * ba).is_ok()
+                    && reader.SetCurrentMediaType(a_idx, None, &pcm).is_ok()
+            };
+            if ok {
+                configured = true;
+                break;
+            }
+        }
+    }
+    if !configured {
+        if let Ok(pcm) = unsafe { MFCreateMediaType() } {
+            let ok = unsafe {
+                pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_ok()
+                    && pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).is_ok()
+                    && pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).is_ok()
+                    && reader.SetCurrentMediaType(a_idx, None, &pcm).is_ok()
+            };
+            if !ok {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+
+    let fmt = read_audio_format(&reader, a_idx)?;
+    Some((reader, a_idx, fmt))
 }
 
-fn preview_worker(path: String, max_w: u32, shared: Arc<PreviewShared>) {
+/// Align an incoming decoded PCM packet to the audio FIFO timeline:
+/// - Trims pre-roll samples that precede `stream_origin_sec` after seeking.
+/// - Prepends silence when the MP4 audio stream begins after `0.0s` (e.g. +0.35s..+0.48s) or
+///   across genuine mid-recording gaps (>35ms) so audio stays sample-locked to video timestamps.
+fn push_aligned_pcm_packet(
+    fifo: &mut VecDeque<i16>,
+    pcm_samples: &[i16],
+    pkt_sec: f64,
+    stream_origin_sec: f64,
+    queued_end_frames: &mut u64,
+    first_pkt_after_seek: &mut bool,
+    sample_rate: u32,
+    channels: usize,
+) {
+    let pkt_frames = pcm_samples.len() / channels;
+    if pkt_frames == 0 || sample_rate == 0 || channels == 0 {
+        return;
+    }
+
+    let sr_f = sample_rate as f64;
+    let expected_sec = stream_origin_sec + (*queued_end_frames as f64) / sr_f;
+    let delta_sec = pkt_sec - expected_sec;
+
+    if *first_pkt_after_seek {
+        if delta_sec < -0.002 {
+            let skip_frames = ((-delta_sec) * sr_f).round() as usize;
+            if skip_frames >= pkt_frames {
+                // Entire packet precedes the seek target; wait for the overlapping packet.
+                return;
+            }
+            *first_pkt_after_seek = false;
+            let keep = pkt_frames - skip_frames;
+            fifo.extend(&pcm_samples[skip_frames * channels..(skip_frames + keep) * channels]);
+            *queued_end_frames = queued_end_frames.saturating_add(keep as u64);
+            return;
+        }
+        *first_pkt_after_seek = false;
+        if delta_sec > 0.015 {
+            // Prepend exact silence for initial audio offset (capped at 5s for safety)
+            let pad_frames = (delta_sec.min(5.0) * sr_f).round() as usize;
+            fifo.extend(std::iter::repeat_n(0i16, pad_frames * channels));
+            *queued_end_frames = queued_end_frames.saturating_add(pad_frames as u64);
+        }
+        fifo.extend(&pcm_samples[..pkt_frames * channels]);
+        *queued_end_frames = queued_end_frames.saturating_add(pkt_frames as u64);
+        return;
+    }
+
+    // Continuous playback: ignore sub-35ms timestamp jitter (e.g. 100ns AAC rounding),
+    // but bridge genuine mid-stream gaps and trim severe overlaps.
+    if delta_sec > 0.035 && delta_sec <= 5.0 {
+        let pad_frames = (delta_sec * sr_f).round() as usize;
+        fifo.extend(std::iter::repeat_n(0i16, pad_frames * channels));
+        *queued_end_frames = queued_end_frames.saturating_add(pad_frames as u64);
+    } else if delta_sec < -0.050 {
+        let skip_frames = ((-delta_sec) * sr_f).round() as usize;
+        if skip_frames >= pkt_frames {
+            return;
+        }
+        let keep = pkt_frames - skip_frames;
+        fifo.extend(&pcm_samples[skip_frames * channels..(skip_frames + keep) * channels]);
+        *queued_end_frames = queued_end_frames.saturating_add(keep as u64);
+        return;
+    }
+
+    fifo.extend(&pcm_samples[..pkt_frames * channels]);
+    *queued_end_frames = queued_end_frames.saturating_add(pkt_frames as u64);
+}
+
+fn audio_preview_worker(path: String, shared: Arc<PreviewShared>) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_err() {
         unsafe { CoUninitialize() };
         return;
     }
 
-    let Ok((reader, src_w, src_h, stride, v_stream, a_stream)) = open_av_preview_reader(&path)
-    else {
+    let Some((reader, a_stream, mut fmt)) = open_audio_preview_reader(&path) else {
         let _ = unsafe { MFShutdown() };
         unsafe { CoUninitialize() };
         return;
     };
 
-    let mut audio_out = if a_stream.is_some() {
-        WasapiPreviewAudio::open()
-    } else {
-        None
+    let mut audio_out = WasapiPreviewAudio::open(fmt.sample_rate, fmt.channels);
+    let timer = PreviewHighResTimer::new();
+    let mut fifo: VecDeque<i16> =
+        VecDeque::with_capacity((fmt.sample_rate as usize) * (fmt.channels as usize));
+    let mut active_epoch: u64 = 0;
+    let mut epoch_started_at = Instant::now();
+    let mut stream_origin_sec: f64 = 0.0;
+    let mut queued_end_frames: u64 = 0;
+    let mut first_pkt_after_seek = true;
+    let mut audio_eof = false;
+    let mut drained_epoch: u64 = 0;
+    let mut last_reconnect_try = Instant::now() - Duration::from_secs(1);
+
+    let clear_audio_clock = |shared: &PreviewShared| {
+        if let Ok(mut clk) = shared.audio_clock.lock() {
+            clk.active = false;
+        }
     };
 
-    let mut play_anchor: Option<(Instant, f64)> = None;
-    let mut last_emitted_ts: f64 = -1.0;
-    let mut audio_min_ts_hns: i64 = 0;
-
     while !shared.stop.load(Ordering::Acquire) {
-        // 1. Prioritize any pending seek (coalescing rapid slider drags)
-        let pending = shared.seek_req.lock().ok().and_then(|mut g| g.take());
-        if let Some((target_sec, fast)) = pending {
+        let (playing, epoch, start_sec) = match shared.ctrl.lock() {
+            Ok(g) => (g.playing, g.play_epoch, g.audio_start_sec),
+            Err(_) => break,
+        };
+
+        if !playing {
             if let Some(ref mut ao) = audio_out {
                 ao.flush_stop();
             }
-            play_anchor = None;
+            clear_audio_clock(&shared);
+            fifo.clear();
+            active_epoch = 0;
+            drained_epoch = 0;
+
+            if let Ok(g) = shared.ctrl.lock() {
+                if !g.playing && !shared.stop.load(Ordering::Acquire) {
+                    let _ = shared.wake.wait_timeout(g, Duration::from_millis(200));
+                }
+            }
+            continue;
+        }
+
+        // If audio already finished draining for this epoch, stay idle until epoch/play changes
+        if drained_epoch == epoch && epoch != 0 {
+            if let Ok(g) = shared.ctrl.lock() {
+                if g.playing && g.play_epoch == epoch && !shared.stop.load(Ordering::Acquire) {
+                    let _ = shared.wake.wait_timeout(g, Duration::from_millis(100));
+                }
+            }
+            continue;
+        }
+
+        // Handle new play start, resume, or seek-while-playing
+        if epoch != active_epoch {
+            active_epoch = epoch;
+            epoch_started_at = Instant::now();
+            drained_epoch = 0;
+            fifo.clear();
+            stream_origin_sec = start_sec.max(0.0);
+            queued_end_frames = 0;
+            first_pkt_after_seek = true;
+            audio_eof = false;
+            clear_audio_clock(&shared);
+
+            let init_vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
+            if audio_out.is_none() {
+                audio_out = WasapiPreviewAudio::open(fmt.sample_rate, fmt.channels);
+            }
+            if let Some(ref mut ao) = audio_out {
+                ao.reset_stream(init_vol);
+            }
+
+            // Seek slightly earlier than target (-100ms) so AAC frame priming never misses the start
+            let seek_hns = ((stream_origin_sec - 0.10).max(0.0) * 10_000_000.0) as i64;
+            let prop = PROPVARIANT::from(seek_hns);
+            let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &prop) };
+        }
+
+        // Auto-reconnect WASAPI render endpoint if device switched/unplugged
+        if audio_out.is_none() {
+            if last_reconnect_try.elapsed() >= Duration::from_millis(500) {
+                last_reconnect_try = Instant::now();
+                if let Some(mut ao) = WasapiPreviewAudio::open(fmt.sample_rate, fmt.channels) {
+                    let init_vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
+                    ao.reset_stream(init_vol);
+                    audio_out = Some(ao);
+                }
+            }
+            if audio_out.is_none() {
+                timer.sleep_for(Duration::from_millis(20));
+                continue;
+            }
+        }
+
+        // 1. Decode audio-only packets ahead into a ~500ms RAM FIFO (zero video contention!)
+        let ch = fmt.channels as usize;
+        let target_fifo_frames = (fmt.sample_rate as usize / 2).max(4096);
+        let mut format_reopened = false;
+        while !audio_eof && (fifo.len() / ch) < target_fifo_frames {
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let aborted = shared
+                .ctrl
+                .lock()
+                .map(|g| !g.playing || g.play_epoch != active_epoch)
+                .unwrap_or(true);
+            if aborted {
+                break;
+            }
+
+            let mut flags = 0u32;
+            let mut ts_hns = 0i64;
+            let mut sample_opt: Option<IMFSample> = None;
+            let ok = unsafe {
+                reader.ReadSample(
+                    a_stream,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts_hns),
+                    Some(&mut sample_opt),
+                )
+            }
+            .is_ok();
+            if !ok {
+                audio_eof = true;
+                break;
+            }
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                if let Some(new_fmt) = read_audio_format(&reader, a_stream) {
+                    if new_fmt != fmt {
+                        fmt = new_fmt;
+                        fifo.clear();
+                        let init_vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
+                        audio_out = WasapiPreviewAudio::open(fmt.sample_rate, fmt.channels);
+                        if let Some(ref mut ao) = audio_out {
+                            ao.reset_stream(init_vol);
+                        }
+                        format_reopened = true;
+                        break;
+                    }
+                }
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                audio_eof = true;
+                break;
+            }
+            if let Some(sample) = sample_opt {
+                if let Ok(buf) = unsafe { sample.ConvertToContiguousBuffer() } {
+                    let mut ptr = std::ptr::null_mut();
+                    let mut cur_len = 0u32;
+                    if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_ok() {
+                        let sample_count = (cur_len as usize) / 2;
+                        if !ptr.is_null() && sample_count >= ch {
+                            let pcm = unsafe {
+                                std::slice::from_raw_parts(ptr as *const i16, sample_count)
+                            };
+                            let pkt_sec = (ts_hns as f64 / 10_000_000.0).max(0.0);
+                            push_aligned_pcm_packet(
+                                &mut fifo,
+                                pcm,
+                                pkt_sec,
+                                stream_origin_sec,
+                                &mut queued_end_frames,
+                                &mut first_pkt_after_seek,
+                                fmt.sample_rate,
+                                ch,
+                            );
+                        }
+                        let _ = unsafe { buf.Unlock() };
+                    }
+                }
+            }
+        }
+        if format_reopened {
+            continue;
+        }
+
+        // Re-check play/epoch before touching WASAPI
+        let still_valid = !shared.stop.load(Ordering::Acquire)
+            && shared
+                .ctrl
+                .lock()
+                .map(|g| g.playing && g.play_epoch == active_epoch)
+                .unwrap_or(false);
+        if !still_valid {
+            continue;
+        }
+
+        // 2. Keep WASAPI ring buffer smoothly filled at 150ms..225ms (never let padding hit 0!)
+        let mut device_lost = false;
+        if let Some(ref mut ao) = audio_out {
+            let prebuffer_frames = (ao.buffer_frames / 2)
+                .clamp(fmt.sample_rate / 12, fmt.sample_rate / 5)
+                .min(ao.buffer_frames.saturating_sub(fmt.sample_rate / 50).max(1))
+                as usize;
+            let target_fill = ((ao.buffer_frames * 3) / 4)
+                .max(prebuffer_frames as u32)
+                .min(ao.buffer_frames) as usize;
+
+            match ao.current_padding() {
+                Ok(pad) => {
+                    if ao.running {
+                        let _ = shared.audio_min_pad_frames.fetch_min(pad, Ordering::Relaxed);
+                        let _ = shared.audio_max_pad_frames.fetch_max(pad, Ordering::Relaxed);
+                        if pad == 0 && !audio_eof {
+                            shared.audio_underruns.fetch_add(1, Ordering::Relaxed);
+                            ao.trigger_recovery_fade();
+                        }
+                    }
+
+                    let want = target_fill.saturating_sub(pad as usize);
+                    if want > 0 && !fifo.is_empty() {
+                        let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
+                        match ao.write_from_fifo(&mut fifo, want, vol) {
+                            Ok(wrote) => {
+                                if wrote > 0 {
+                                    shared.audio_writes.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(_) => {
+                                device_lost = true;
+                            }
+                        }
+                    }
+
+                    // Pre-buffer gate: start WASAPI once ~150ms cushion is queued AND any
+                    // concurrent video seek has landed (capped at 450ms wait so audio never hangs).
+                    if !device_lost && !ao.running {
+                        let filled = ao.frames_written as usize;
+                        let video_still_seeking = shared
+                            .ctrl
+                            .lock()
+                            .map(|g| g.video_seeking)
+                            .unwrap_or(false)
+                            && epoch_started_at.elapsed() < Duration::from_millis(450);
+                        if !video_still_seeking
+                            && (filled >= prebuffer_frames || (audio_eof && filled > 0))
+                        {
+                            if ao.start().is_err() {
+                                device_lost = true;
+                            }
+                        } else if audio_eof && filled == 0 {
+                            clear_audio_clock(&shared);
+                            drained_epoch = active_epoch;
+                            continue;
+                        }
+                    }
+
+                    // Publish exact speaker-output Audio Master Clock for the video thread
+                    if !device_lost && ao.running {
+                        match ao.current_padding() {
+                            Ok(cur_pad) => {
+                                let played = ao.frames_written.saturating_sub(cur_pad as u64);
+                                let clock_sec =
+                                    stream_origin_sec + (played as f64) / (fmt.sample_rate as f64);
+                                if audio_eof && fifo.is_empty() && cur_pad == 0 {
+                                    ao.flush_stop();
+                                    clear_audio_clock(&shared);
+                                    drained_epoch = active_epoch;
+                                    continue;
+                                }
+                                if let Ok(mut clk) = shared.audio_clock.lock() {
+                                    clk.active = true;
+                                    clk.epoch = active_epoch;
+                                    clk.sec = clock_sec;
+                                    clk.updated_at = Instant::now();
+                                }
+                            }
+                            Err(_) => {
+                                device_lost = true;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    device_lost = true;
+                }
+            }
+        }
+
+        if device_lost {
+            audio_out = None;
+            clear_audio_clock(&shared);
+            last_reconnect_try = Instant::now();
+            // Advance stream_origin_sec to current playback position so reconnect stays in sync
+            if let Ok(g) = shared.ctrl.lock() {
+                stream_origin_sec = g.position_sec.max(0.0);
+            }
+            queued_end_frames = 0;
+            first_pkt_after_seek = true;
+            fifo.clear();
+            let seek_hns = ((stream_origin_sec - 0.10).max(0.0) * 10_000_000.0) as i64;
+            let _ = unsafe {
+                reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(seek_hns))
+            };
+            continue;
+        }
+
+        // High-res 5ms wake cycle keeps WASAPI cushion steady (twice per 10ms audio engine period)
+        timer.sleep_for(Duration::from_millis(5));
+    }
+
+    clear_audio_clock(&shared);
+    drop(audio_out);
+    drop(reader);
+    let _ = unsafe { MFShutdown() };
+    unsafe { CoUninitialize() };
+}
+
+fn video_preview_worker(path: String, max_w: u32, shared: Arc<PreviewShared>) {
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_err() {
+        unsafe { CoUninitialize() };
+        return;
+    }
+
+    let Ok(v_reader) = open_video_preview_reader(&path) else {
+        if let Ok(mut g) = shared.ctrl.lock() {
+            g.video_seeking = false;
+            shared.wake.notify_all();
+        }
+        let _ = unsafe { MFShutdown() };
+        unsafe { CoUninitialize() };
+        return;
+    };
+    let mut src_w = v_reader.src_w;
+    let mut src_h = v_reader.src_h;
+    let mut stride = v_reader.stride;
+    let v_stream = v_reader.v_stream;
+    let reader = &v_reader.reader;
+
+    let timer = PreviewHighResTimer::new();
+    let mut wall_anchor: Option<(Instant, f64)> = None;
+    let mut last_emitted_ts: f64 = -1.0;
+    let mut last_emit_wall = Instant::now();
+    let mut last_play_epoch: u64 = 0;
+    let mut current_reader_sec: f64 = -1.0;
+
+    while !shared.stop.load(Ordering::Acquire) {
+        // 1. Prioritize any pending seek (coalescing rapid slider drags)
+        let pending_seek = shared.ctrl.lock().ok().and_then(|mut g| {
+            g.seek_req.take().map(|(sec, fast)| (sec, fast, g.seek_seq))
+        });
+
+        if let Some((target_sec, fast, my_seq)) = pending_seek {
+            wall_anchor = None;
             last_emitted_ts = -1.0;
+            let seek_started = Instant::now();
             let target_hns = (target_sec.max(0.0) * 10_000_000.0) as i64;
-            audio_min_ts_hns = target_hns.saturating_sub(800_000);
             let prop = PROPVARIANT::from(target_hns);
             let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &prop) };
 
-            let max_reads = if fast { 4 } else { 24 };
+            // 150 frames covers a full 2-second 60fps GOP for frame-accurate seeks,
+            // guarded by a hard 350ms budget + 60ms provisional keyframe display so slow CPUs /
+            // huge GOPs / deep seeks never stall the preview or appear frozen.
+            let max_reads = if fast { 4 } else { 150 };
             let mut chosen: Option<(i64, IMFSample)> = None;
+            let mut emitted_provisional = false;
             for _ in 0..max_reads {
                 if shared.stop.load(Ordering::Acquire) {
+                    chosen = None;
                     break;
                 }
-                if shared.seek_req.lock().map(|g| g.is_some()).unwrap_or(false) {
+                let superseded = shared
+                    .ctrl
+                    .lock()
+                    .map(|g| g.seek_seq != my_seq)
+                    .unwrap_or(true);
+                if superseded {
                     chosen = None;
                     break;
                 }
@@ -1039,170 +1853,233 @@ fn preview_worker(path: String, max_w: u32, shared: Arc<PreviewShared>) {
                 {
                     break;
                 }
+                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                    if let Some((w, h, s)) = read_video_geometry(&reader, v_stream) {
+                        src_w = w;
+                        src_h = h;
+                        stride = s;
+                    }
+                }
                 if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
                     break;
                 }
                 if let Some(s) = sample_opt {
+                    if !fast
+                        && !emitted_provisional
+                        && ts < target_hns - 150_000
+                        && seek_started.elapsed() >= Duration::from_millis(60)
+                    {
+                        if let Ok(frame) =
+                            sample_to_decoded_frame(&s, src_w, src_h, stride, max_w)
+                        {
+                            let sec = (ts as f64 / 10_000_000.0).max(0.0);
+                            if let Ok(mut slot) = shared.latest_frame.lock() {
+                                *slot = Some((sec, frame));
+                            }
+                            emitted_provisional = true;
+                        }
+                    }
                     chosen = Some((ts, s));
-                    if fast || ts >= target_hns - 350_000 {
+                    if fast
+                        || ts >= target_hns - 150_000
+                        || seek_started.elapsed() >= Duration::from_millis(350)
+                    {
                         break;
                     }
                 }
             }
             if let Some((ts, sample)) = chosen {
-                audio_min_ts_hns = ts.saturating_sub(500_000);
                 if let Ok(frame) = sample_to_decoded_frame(&sample, src_w, src_h, stride, max_w) {
                     let sec = (ts as f64 / 10_000_000.0).max(0.0);
+                    current_reader_sec = sec;
                     last_emitted_ts = sec;
+                    last_emit_wall = Instant::now();
                     if let Ok(mut slot) = shared.latest_frame.lock() {
                         *slot = Some((sec, frame));
                     }
+                    if let Ok(mut g) = shared.ctrl.lock() {
+                        if g.seek_seq == my_seq {
+                            g.video_seeking = false;
+                            if !g.playing {
+                                g.position_sec = sec;
+                            }
+                            shared.wake.notify_all();
+                        }
+                    }
+                }
+            } else if let Ok(mut g) = shared.ctrl.lock() {
+                if g.seek_seq == my_seq {
+                    g.video_seeking = false;
+                    shared.wake.notify_all();
                 }
             }
             continue;
         }
 
-        // 2. Sequential synchronized A/V hardware playback (~30fps video + 48kHz WASAPI audio!)
-        if shared.playing.load(Ordering::Acquire) {
-            let read_stream = if a_stream.is_some() && audio_out.is_some() {
-                MF_SOURCE_READER_ANY_STREAM.0 as u32
+        // 2. Check play state; sleep idle with 0% CPU when paused
+        let (playing, epoch, start_sec, has_seek) = match shared.ctrl.lock() {
+            Ok(g) => (g.playing, g.play_epoch, g.audio_start_sec, g.seek_req.is_some()),
+            Err(_) => break,
+        };
+        if has_seek {
+            continue;
+        }
+        if !playing {
+            wall_anchor = None;
+            if let Ok(g) = shared.ctrl.lock() {
+                if !g.playing && g.seek_req.is_none() && !shared.stop.load(Ordering::Acquire) {
+                    let _ = shared.wake.wait_timeout(g, Duration::from_millis(200));
+                }
+            }
+            continue;
+        }
+
+        // On play start/resume, ensure video reader is aligned near `start_sec`
+        if epoch != last_play_epoch {
+            last_play_epoch = epoch;
+            wall_anchor = None;
+            if current_reader_sec < 0.0 || (current_reader_sec - start_sec).abs() > 0.20 {
+                let target_hns = (start_sec.max(0.0) * 10_000_000.0) as i64;
+                let _ = unsafe {
+                    reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(target_hns))
+                };
+                current_reader_sec = start_sec;
+                last_emitted_ts = -1.0;
+            }
+        }
+
+        // 3. Sequential hardware video decode synchronized to the live WASAPI audio clock
+        let mut flags = 0u32;
+        let mut ts = 0i64;
+        let mut sample_opt: Option<IMFSample> = None;
+        let read_ok = unsafe {
+            reader.ReadSample(
+                v_stream,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut ts),
+                Some(&mut sample_opt),
+            )
+        }
+        .is_ok();
+
+        if !read_ok || (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            shared.eof.store(true, Ordering::Release);
+            if let Ok(mut g) = shared.ctrl.lock() {
+                g.playing = false;
+                shared.wake.notify_all();
+            }
+            wall_anchor = None;
+            continue;
+        }
+
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+            if let Some((w, h, s)) = read_video_geometry(&reader, v_stream) {
+                src_w = w;
+                src_h = h;
+                stride = s;
+            }
+        }
+
+        let Some(sample) = sample_opt else {
+            continue;
+        };
+
+        let sec = (ts as f64 / 10_000_000.0).max(0.0);
+        current_reader_sec = sec;
+
+        // Skip GOP pre-roll frames that precede `start_sec` without wasting CPU on downscaling
+        if sec + 0.025 < start_sec && last_emitted_ts < 0.0 {
+            continue;
+        }
+
+        // Allow full 60fps smooth playback (only decimate >75fps sources)
+        if last_emitted_ts >= 0.0 && sec > last_emitted_ts && (sec - last_emitted_ts) < 0.013 {
+            continue;
+        }
+
+        // Pace video to the live WASAPI audio master clock (or high-res wall clock if no audio)
+        let mut aborted = false;
+        let mut master_sec = sec;
+        loop {
+            if shared.stop.load(Ordering::Acquire) {
+                aborted = true;
+                break;
+            }
+            let valid = shared
+                .ctrl
+                .lock()
+                .map(|g| g.playing && g.play_epoch == epoch && g.seek_req.is_none())
+                .unwrap_or(false);
+            if !valid {
+                aborted = true;
+                break;
+            }
+
+            let audio_clk_sec = shared.audio_clock.lock().ok().and_then(|clk| {
+                if clk.active && clk.epoch == epoch {
+                    Some(clk.sec + clk.updated_at.elapsed().as_secs_f64().min(0.025))
+                } else {
+                    None
+                }
+            });
+
+            if let Some(ac) = audio_clk_sec {
+                wall_anchor = None;
+                master_sec = ac;
             } else {
-                v_stream
-            };
-            let mut actual_stream = 0u32;
-            let mut flags = 0u32;
-            let mut ts = 0i64;
-            let mut sample_opt: Option<IMFSample> = None;
-            let read_ok = unsafe {
-                reader.ReadSample(
-                    read_stream,
-                    0,
-                    Some(&mut actual_stream),
-                    Some(&mut flags),
-                    Some(&mut ts),
-                    Some(&mut sample_opt),
-                )
-            }
-            .is_ok();
-
-            if !read_ok {
-                shared.playing.store(false, Ordering::Release);
-                shared.eof.store(true, Ordering::Release);
-                if let Some(ref mut ao) = audio_out {
-                    ao.flush_stop();
-                }
-                play_anchor = None;
-                continue;
-            }
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-                if actual_stream == v_stream || read_stream == v_stream {
-                    shared.playing.store(false, Ordering::Release);
-                    shared.eof.store(true, Ordering::Release);
-                    if let Some(ref mut ao) = audio_out {
-                        ao.flush_stop();
-                    }
-                    play_anchor = None;
-                }
-                continue;
+                let (aw, asec) = *wall_anchor.get_or_insert((Instant::now(), sec));
+                master_sec = asec + aw.elapsed().as_secs_f64();
             }
 
-            if Some(actual_stream) == a_stream {
-                if ts >= audio_min_ts_hns {
-                    if let (Some(sample), Some(ao)) = (sample_opt, audio_out.as_mut()) {
-                        if let Ok(buf) = unsafe { sample.ConvertToContiguousBuffer() } {
-                            let mut ptr = std::ptr::null_mut();
-                            let mut cur_len = 0u32;
-                            if unsafe { buf.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_ok() {
-                                if !ptr.is_null() && cur_len > 0 {
-                                    let bytes = unsafe {
-                                        std::slice::from_raw_parts(ptr, cur_len as usize)
-                                    };
-                                    ao.write_pcm(bytes, &shared);
-                                }
-                                let _ = unsafe { buf.Unlock() };
-                            }
-                        }
-                    }
-                }
-                continue;
+            let lead = sec - master_sec;
+            if lead <= 0.002 {
+                break;
             }
-
-            if actual_stream == v_stream {
-                if let Some(sample) = sample_opt {
-                    let sec = (ts as f64 / 10_000_000.0).max(0.0);
-                    // Allow full 60fps smooth playback (only decimate >75fps sources)
-                    if last_emitted_ts >= 0.0
-                        && (sec - last_emitted_ts) < 0.013
-                        && sec > last_emitted_ts
-                    {
-                        continue;
-                    }
-
-                    let (anchor_wall, anchor_sec) =
-                        *play_anchor.get_or_insert((Instant::now(), sec));
-                    let target_elapsed = (sec - anchor_sec).max(0.0);
-                    let actual_elapsed = anchor_wall.elapsed().as_secs_f64();
-                    if target_elapsed > actual_elapsed + 0.002 {
-                        let remain_s = (target_elapsed - actual_elapsed).min(0.060);
-                        // Coarse wait leaves 2ms margin so Windows 15.6ms timer won't overshoot 60fps
-                        let coarse_ms = ((remain_s - 0.002) * 1000.0).max(0.0) as u64;
-                        if coarse_ms >= 2 {
-                            if let Ok(g) = shared.seek_req.lock() {
-                                if g.is_none() {
-                                    let _ = shared
-                                        .wake
-                                        .wait_timeout(g, Duration::from_millis(coarse_ms));
-                                }
-                            }
-                        }
-                        // Fine align remaining sub-2ms without busy-looping on long waits
-                        while anchor_wall.elapsed().as_secs_f64() + 0.0005 < target_elapsed
-                            && shared.playing.load(Ordering::Acquire)
-                            && !shared.stop.load(Ordering::Acquire)
-                        {
-                            std::thread::yield_now();
-                        }
-                    } else if actual_elapsed > target_elapsed + 0.30 {
-                        play_anchor = Some((Instant::now(), sec));
-                    }
-
-                    if !shared.playing.load(Ordering::Acquire)
-                        || shared.stop.load(Ordering::Acquire)
-                        || shared.seek_req.lock().map(|g| g.is_some()).unwrap_or(false)
-                    {
-                        continue;
-                    }
-
-                    if let Ok(frame) =
-                        sample_to_decoded_frame(&sample, src_w, src_h, stride, max_w)
-                    {
-                        last_emitted_ts = sec;
-                        if let Ok(mut slot) = shared.latest_frame.lock() {
-                            *slot = Some((sec, frame));
-                        }
-                    }
-                }
+            if audio_clk_sec.is_none() && lead > 1.5 {
+                wall_anchor = Some((Instant::now(), sec));
+                master_sec = sec;
+                break;
             }
+            // Sub-millisecond wait in <= 8ms slices for instant pause/seek responsiveness
+            let slice_s = (lead - 0.0005).clamp(0.0005, 0.008);
+            timer.sleep_for(Duration::from_secs_f64(slice_s));
+        }
+
+        if aborted {
             continue;
         }
 
-        // 3. Idle: flush audio immediately and sleep with 0% CPU until seek, play, or stop
-        if let Some(ref mut ao) = audio_out {
-            ao.flush_stop();
+        // Drop late video frames (>45ms behind audio) instead of choking playback or falling out of sync;
+        // if video ever falls >800ms behind (e.g. heavy 4K CPU fallback), jump forward to catch up.
+        if master_sec > sec + 0.80 {
+            let jump_hns = (master_sec.max(0.0) * 10_000_000.0) as i64;
+            let _ = unsafe {
+                reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(jump_hns))
+            };
+            last_emitted_ts = -1.0;
+            continue;
         }
-        play_anchor = None;
-        if let Ok(g) = shared.seek_req.lock() {
-            if g.is_none()
-                && !shared.playing.load(Ordering::Acquire)
-                && !shared.stop.load(Ordering::Acquire)
-            {
-                let _ = shared.wake.wait_timeout(g, Duration::from_millis(200));
+        if master_sec > sec + 0.045 && last_emit_wall.elapsed() < Duration::from_millis(120) {
+            continue;
+        }
+
+        if let Ok(frame) = sample_to_decoded_frame(&sample, src_w, src_h, stride, max_w) {
+            last_emitted_ts = sec;
+            last_emit_wall = Instant::now();
+            if let Ok(mut slot) = shared.latest_frame.lock() {
+                *slot = Some((sec, frame));
+            }
+            if let Ok(mut g) = shared.ctrl.lock() {
+                if g.playing && g.play_epoch == epoch && g.seek_req.is_none() {
+                    g.position_sec = sec;
+                }
             }
         }
     }
 
-    drop(audio_out);
-    drop(reader);
+    drop(v_reader);
     let _ = unsafe { MFShutdown() };
     unsafe { CoUninitialize() };
 }
@@ -2392,47 +3269,55 @@ fn scale_or_copy_bgra_scan0(
     }
 }
 
-fn downscale_bgra(
-    src_ptr: *const u8,
-    pitch: i32,
+/// Fast LUT-based nearest downscale from logical row-0 `scan0` with signed row `pitch`
+/// into a tightly-packed top-down BGRA buffer (opaque alpha `0xFF`).
+fn downscale_bgra_scan0(
+    src_scan0: *const u8,
+    pitch: isize,
     src_w: u32,
     src_h: u32,
     dst: &mut [u8],
     dst_w: u32,
     dst_h: u32,
 ) {
-    let abs_pitch = pitch.unsigned_abs() as isize;
-    let bottom_up = pitch < 0;
+    let dst_row_bytes = (dst_w * 4) as usize;
+    if src_w == dst_w && src_h == dst_h {
+        for dy in 0..dst_h as isize {
+            let srow = unsafe { src_scan0.offset(dy * pitch) };
+            let drow = &mut dst[(dy as usize) * dst_row_bytes..(dy as usize + 1) * dst_row_bytes];
+            for (dx, px) in drow.chunks_exact_mut(4).enumerate() {
+                let raw = unsafe { std::ptr::read_unaligned(srow.add(dx * 4) as *const u32) };
+                px.copy_from_slice(&(raw | 0xFF00_0000).to_ne_bytes());
+            }
+        }
+        return;
+    }
+
+    let mut x_lut: Vec<usize> = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w {
+        let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
+        x_lut.push(sx * 4);
+    }
 
     for dy in 0..dst_h {
         let sy = ((dy as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as isize;
-        let row_ptr = unsafe {
-            if bottom_up {
-                src_ptr.offset((src_h as isize - 1 - sy) * abs_pitch)
-            } else {
-                src_ptr.offset(sy * abs_pitch)
-            }
-        };
-        let dst_row_off = (dy * dst_w * 4) as usize;
-        for dx in 0..dst_w {
-            let sx = ((dx as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as isize;
-            let sp = unsafe { row_ptr.offset(sx * 4) };
-            let dp = dst_row_off + (dx * 4) as usize;
-            unsafe {
-                dst[dp] = *sp;
-                dst[dp + 1] = *sp.add(1);
-                dst[dp + 2] = *sp.add(2);
-                dst[dp + 3] = 0xFF;
-            }
+        let srow = unsafe { src_scan0.offset(sy * pitch) };
+        let drow = &mut dst[(dy as usize) * dst_row_bytes..(dy as usize + 1) * dst_row_bytes];
+        for (px, &sx_off) in drow.chunks_exact_mut(4).zip(x_lut.iter()) {
+            let raw = unsafe { std::ptr::read_unaligned(srow.add(sx_off) as *const u32) };
+            px.copy_from_slice(&(raw | 0xFF00_0000).to_ne_bytes());
         }
     }
 }
 
 /// Extract a high-precision 100ms-resolution logarithmic (dB) audio waveform (`0.0..=1.0`)
 /// using audio-only Media Foundation decoding (video stream disabled for speed).
-/// Uses true dB scaling (-54 dB .. -1 dB) so quiet speech/footsteps remain visible while
-/// gunshots/explosions spike sharply. Caches raw `u8` samples in `<mp4>.wave3.bin` (~17 KB/30m).
-pub fn extract_audio_waveform(input_path: &str, _unused_bins: usize) -> Vec<f32> {
+/// Runs at below-normal priority and honors `cancel` so switching/closing a large 4GB clip
+/// immediately stops disk scanning instead of competing with preview seeking.
+pub fn extract_audio_waveform_cancellable(input_path: &str, cancel: &AtomicBool) -> Vec<f32> {
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     let cache_path = format!("{input_path}.wave3.bin");
     if let Ok(bytes) = std::fs::read(&cache_path) {
         if bytes.len() >= 16 {
@@ -2440,13 +3325,19 @@ pub fn extract_audio_waveform(input_path: &str, _unused_bins: usize) -> Vec<f32>
         }
     }
 
-    let Ok(()) = (unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }) else {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_err() {
+        unsafe { CoUninitialize() };
         return Vec::new();
-    };
-    let result = extract_audio_waveform_inner(input_path);
+    }
+    let result = extract_audio_waveform_inner(input_path, cancel);
     let _ = unsafe { MFShutdown() };
+    unsafe { CoUninitialize() };
 
-    if !result.is_empty() {
+    if !result.is_empty() && !cancel.load(Ordering::Relaxed) {
         let quantized: Vec<u8> = result
             .iter()
             .map(|&v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
@@ -2456,7 +3347,13 @@ pub fn extract_audio_waveform(input_path: &str, _unused_bins: usize) -> Vec<f32>
     result
 }
 
-fn extract_audio_waveform_inner(input_path: &str) -> Vec<f32> {
+#[allow(dead_code)]
+pub fn extract_audio_waveform(input_path: &str, _unused_bins: usize) -> Vec<f32> {
+    let never = AtomicBool::new(false);
+    extract_audio_waveform_cancellable(input_path, &never)
+}
+
+fn extract_audio_waveform_inner(input_path: &str, cancel: &AtomicBool) -> Vec<f32> {
     let url = HSTRING::from(input_path);
     let Ok(reader) = (unsafe { MFCreateSourceReaderFromURL(&url, None) }) else {
         return Vec::new();
@@ -2521,7 +3418,12 @@ fn extract_audio_waveform_inner(input_path: &str) -> Vec<f32> {
     let dur_f = dur_100ns as f64;
     let bin_per_frame = (bins as f64) / (dur_sec * 48_000.0).max(1.0);
 
+    let mut pkt_idx: u32 = 0;
     loop {
+        if (pkt_idx & 15) == 0 && cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        pkt_idx = pkt_idx.wrapping_add(1);
         let mut flags = 0u32;
         let mut ts_100ns = 0i64;
         let mut sample_opt: Option<IMFSample> = None;
@@ -2642,5 +3544,177 @@ mod tests {
             println!("OUT: {p} -> mf_dur={dur:.3}s");
             assert!(dur > 5.0 && dur < 30.0, "unexpected duration {dur:.3}s for {p}");
         }
+    }
+
+    #[test]
+    fn audio_timeline_alignment_pads_initial_offset_and_trims_seek_preroll() {
+        // 1. Initial audio offset (+0.48s): should prepend 0.48s of silence before first packet
+        let mut fifo = VecDeque::new();
+        let mut queued_end = 0u64;
+        let mut first = true;
+        let pkt = vec![1000i16; 1024 * 2];
+        push_aligned_pcm_packet(
+            &mut fifo,
+            &pkt,
+            0.480,
+            0.0,
+            &mut queued_end,
+            &mut first,
+            48_000,
+            2,
+        );
+        assert!(!first);
+        let expected_pad = (0.480f64 * 48_000.0).round() as u64;
+        assert_eq!(queued_end, expected_pad + 1024);
+        assert_eq!(fifo.len(), (expected_pad as usize + 1024) * 2);
+        assert_eq!(fifo[0], 0);
+        assert_eq!(fifo[(expected_pad as usize) * 2], 1000);
+
+        // 2. Seek pre-roll: packet starts at 29.990s while seek target is 30.000s -> trim 480 frames
+        fifo.clear();
+        queued_end = 0;
+        first = true;
+        push_aligned_pcm_packet(
+            &mut fifo,
+            &pkt,
+            29.990,
+            30.000,
+            &mut queued_end,
+            &mut first,
+            48_000,
+            2,
+        );
+        assert!(!first);
+        assert_eq!(queued_end, 1024 - 480);
+        assert_eq!(fifo.len(), (1024 - 480) * 2);
+    }
+
+    #[test]
+    fn preview_soft_limiter_prevents_hard_clipping_above_full_scale() {
+        assert_eq!(soft_limit_preview_sample(15_000.0), 15_000);
+        assert_eq!(soft_limit_preview_sample(-15_000.0), -15_000);
+        let loud = soft_limit_preview_sample(45_000.0);
+        assert!(loud > 30_000 && loud < 32_767, "expected soft limit, got {loud}");
+        let louder = soft_limit_preview_sample(90_000.0);
+        assert!(louder > loud, "monotonic soft limit failed: {loud} -> {louder}");
+    }
+
+    #[test]
+    fn verify_preview_player_zero_underruns_when_env_set() {
+        let Ok(src) = std::env::var("VIGIL_DIAG_MP4") else {
+            return;
+        };
+        let src_for_dur = src.clone();
+        // 1. Play from 0.0s (exercises initial audio offset silence padding, e.g. +0.48s)
+        let player = PreviewPlayer::open(src, 1280, 0.0);
+        player.set_playing(true);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(900) {
+            let _ = player.take_latest_frame();
+            thread::sleep(Duration::from_millis(8));
+        }
+
+        // 2. Pause -> Seek to 30.0s -> Play for 2.5s
+        player.set_playing(false);
+        thread::sleep(Duration::from_millis(40));
+        player.seek(30.0, false);
+        player.set_playing(true);
+
+        let start = Instant::now();
+        let mut frames_received = 0u32;
+        let mut first_sec: Option<f64> = None;
+        let mut last_sec: f64 = 0.0;
+        let mut non_black_pixels = 0usize;
+        while start.elapsed() < Duration::from_millis(2500) {
+            if let Some((sec, frame)) = player.take_latest_frame() {
+                if first_sec.is_none() && sec >= 29.0 {
+                    first_sec = Some(sec);
+                    non_black_pixels = frame
+                        .bgra
+                        .chunks_exact(4)
+                        .step_by(97)
+                        .filter(|p| p[0] > 5 || p[1] > 5 || p[2] > 5)
+                        .count();
+                }
+                last_sec = sec;
+                frames_received += 1;
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+
+        // 3. Deep seek toward the back (simulating clicking a late highlight or dragging slider to the end)
+        let dur_sec = get_mp4_duration_sec(&src_for_dur).unwrap_or(120.0);
+        let deep_target = (dur_sec * 0.90).max(60.0).min((dur_sec - 5.0).max(1.0));
+        let t_seek_call = Instant::now();
+        player.seek(deep_target, false);
+        let seek_call_ms = t_seek_call.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            seek_call_ms < 5.0,
+            "PreviewPlayer::seek blocked caller thread for {seek_call_ms:.2}ms"
+        );
+
+        let s3 = Instant::now();
+        let mut sec_after_live_seek = 0.0f64;
+        let mut first_deep_frame_ms = None;
+        while s3.elapsed() < Duration::from_millis(1200) {
+            if let Some((sec, _)) = player.take_latest_frame() {
+                if sec >= deep_target - 5.0 && first_deep_frame_ms.is_none() {
+                    first_deep_frame_ms = Some(s3.elapsed().as_secs_f64() * 1000.0);
+                }
+                sec_after_live_seek = sec;
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+
+        let underruns = player.shared.audio_underruns.load(Ordering::Relaxed);
+        let min_pad = player.shared.audio_min_pad_frames.load(Ordering::Relaxed);
+        let max_pad = player.shared.audio_max_pad_frames.load(Ordering::Relaxed);
+        let writes = player.shared.audio_writes.load(Ordering::Relaxed);
+        let clk_sec = player
+            .shared
+            .audio_clock
+            .lock()
+            .map(|c| c.sec)
+            .unwrap_or(0.0);
+
+        // Verify non-blocking Drop (must never freeze UI thread on Back / Esc / clip switch)
+        let t_drop = Instant::now();
+        drop(player);
+        let drop_ms = t_drop.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "Decoupled PreviewPlayer stats: seg2 frames_rx={frames_received} ({:.1}fps), seg2={:.3}..{:.3}s, deep_target={:.1}s, first_deep_frame={:?}ms, seg3_video={:.3}s, seg3_audio_clk={:.3}s, av_delta={:.1}ms, seek_call={:.2}ms, drop={:.2}ms, non_black={non_black_pixels}",
+            frames_received as f64 / 2.5,
+            first_sec.unwrap_or(0.0),
+            last_sec,
+            deep_target,
+            first_deep_frame_ms.map(|v| v.round()),
+            sec_after_live_seek,
+            clk_sec,
+            (sec_after_live_seek - clk_sec).abs() * 1000.0,
+            seek_call_ms,
+            drop_ms
+        );
+        println!(
+            "WASAPI health: writes={writes}, underruns={underruns}, min_pad={min_pad} ({:.1}ms), max_pad={max_pad} ({:.1}ms)",
+            if min_pad == u32::MAX { 0.0 } else { min_pad as f64 / 48.0 },
+            max_pad as f64 / 48.0
+        );
+
+        assert!(
+            drop_ms < 10.0,
+            "PreviewPlayer::drop blocked caller thread for {drop_ms:.2}ms"
+        );
+        assert_eq!(underruns, 0, "WASAPI audio underrun occurred during preview playback!");
+        assert!(writes > 80, "expected continuous WASAPI writes, got {writes}");
+        assert!(
+            min_pad >= 2400 && min_pad < u32::MAX,
+            "WASAPI min padding dropped below 50ms: {min_pad} frames"
+        );
+        assert!(non_black_pixels > 100, "decoded D3D11 frame appears blank/black");
+        assert!(
+            (sec_after_live_seek - clk_sec).abs() < 0.15,
+            "A/V sync drifted too far: video={sec_after_live_seek:.3}s audio={clk_sec:.3}s"
+        );
     }
 }

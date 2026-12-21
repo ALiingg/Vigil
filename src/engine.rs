@@ -116,17 +116,67 @@ impl RecorderEngine {
                     thread::sleep(Duration::from_secs(sleep_secs));
                     tick += 1;
 
-                    let auto_enabled = eng
-                        .inner
-                        .lock()
-                        .map(|st| st.config.auto_record && !st.manual_mode)
-                        .unwrap_or(false);
+                    // Snapshot config under a brief lock so disk/network I/O never stalls IPC `snapshot()`.
+                    let (cfg_snap, manual_mode, reset_detector) = {
+                        let Ok(mut st) = eng.inner.lock() else {
+                            continue;
+                        };
+                        let reset = st.detector_reset_pending;
+                        if reset {
+                            st.detector_reset_pending = false;
+                        }
+                        (st.config.clone(), st.manual_mode, reset)
+                    };
 
+                    if reset_detector {
+                        detector.reset();
+                    }
+
+                    let auto_enabled = cfg_snap.auto_record && !manual_mode;
                     let procs = if auto_enabled {
                         Some(watcher::list_window_processes())
                     } else {
                         None
                     };
+                    let scanned_recs = if tick % 8 == 0 {
+                        Some(storage::scan_recordings(
+                            &cfg_snap.output_dir,
+                            cfg_snap.max_storage_gb,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    // Evaluate smart match detector completely lock-free (avoids blocking UI IPC on
+                    // Tarkov/R6 directory scans or LoL Live Port TLS probes).
+                    let matched_eval = if let Some(ref p) = procs {
+                        if let Some(game) = watcher::find_matching_game(
+                            p,
+                            &cfg_snap.game_watchlist,
+                            cfg_snap.auto_detect_fullscreen,
+                        ) {
+                            let eval_opt = if cfg_snap.smart_match_only {
+                                Some(detector.evaluate(
+                                    &game.exe_name,
+                                    game.pid,
+                                    game.hwnd,
+                                    &cfg_snap.tarkov_log_dir,
+                                    &cfg_snap.r6_dir,
+                                    cfg_snap.match_start_delay_sec,
+                                    cfg_snap.lobby_grace_sec,
+                                ))
+                            } else {
+                                None
+                            };
+                            Some(Some((game, eval_opt)))
+                        } else {
+                            detector.reset();
+                            Some(None)
+                        }
+                    } else {
+                        None
+                    };
+
                     let mut start_req: Option<(String, Option<(isize, u32)>)> = None;
                     let mut should_stop = false;
 
@@ -137,43 +187,18 @@ impl RecorderEngine {
                         if let Some(ref p) = procs {
                             st.cached_processes = p.clone();
                         }
-
-                        if tick % 8 == 0 {
-                            let (recs, info) = storage::scan_recordings(
-                                &st.config.output_dir,
-                                st.config.max_storage_gb,
-                            );
+                        if let Some((recs, info)) = scanned_recs {
                             st.cached_recordings = recs;
                             st.cached_storage = info;
                         }
 
-                        if st.detector_reset_pending {
-                            st.detector_reset_pending = false;
-                            detector.reset();
-                        }
-
-                        if let Some(ref p) = procs {
+                        if let Some(match_res) = matched_eval {
                             if st.config.auto_record && !st.manual_mode {
-                                let matched = watcher::find_matching_game(
-                                    p,
-                                    &st.config.game_watchlist,
-                                    st.config.auto_detect_fullscreen,
-                                );
-
-                                if let Some(game) = matched {
+                                if let Some((game, eval_opt)) = match_res {
                                     game_active_prev = true;
                                     st.last_game_seen = Some(Instant::now());
 
-                                    let should_record_now = if st.config.smart_match_only {
-                                        let eval = detector.evaluate(
-                                            &game.exe_name,
-                                            game.pid,
-                                            game.hwnd,
-                                            &st.config.tarkov_log_dir,
-                                            &st.config.r6_dir,
-                                            st.config.match_start_delay_sec,
-                                            st.config.lobby_grace_sec,
-                                        );
+                                    let should_record_now = if let Some(eval) = eval_opt {
                                         st.match_state = eval.status_label;
                                         eval.in_match
                                     } else {
@@ -208,7 +233,6 @@ impl RecorderEngine {
                                     }
                                 } else {
                                     game_active_prev = false;
-                                    detector.reset();
                                     st.auto_suppressed_until_lobby = false;
                                     st.match_state = "等待游戏启动".to_string();
                                     if st.session.is_some() {

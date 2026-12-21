@@ -23,8 +23,15 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11RenderTargetView,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_FOUND,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+};
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -49,6 +56,10 @@ const WGC_FRAME_POOL_BUFFERS: i32 = 3;
 const STALL_REBUILD_THRESHOLD: Duration = Duration::from_secs(5);
 /// How often to retry upgrading a temporary monitor fallback back to `CreateForWindow`.
 const WINDOW_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+/// Minimum backoff between DXGI Desktop Duplication recreation attempts (e.g. during UAC / alt-tab).
+const DXGI_RECREATE_COOLDOWN: Duration = Duration::from_millis(250);
+/// After this many consecutive DXGI recreation failures (~3s), seamlessly fall back to WGC.
+const DXGI_MAX_RECREATE_FAILURES: u32 = 12;
 const HRESULT_E_ACCESSDENIED: u32 = 0x8007_0005;
 const HRESULT_E_NOINTERFACE: u32 = 0x8000_4002;
 const HRESULT_REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
@@ -78,27 +89,134 @@ pub enum GrabOutcome {
 struct CaptureItemResult {
     item: GraphicsCaptureItem,
     using_window: bool,
-    active_hwnd: isize,
     fallback_warning: Option<String>,
     access_denied: bool,
 }
 
+struct WgcBackend {
+    _item: GraphicsCaptureItem,
+    frame_pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    session_closed: Arc<AtomicBool>,
+    last_content_size: SizeInt32,
+}
+
+impl Drop for WgcBackend {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+    }
+}
+
+struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
+
+impl Drop for FrameReleaseGuard<'_> {
+    fn drop(&mut self) {
+        let _ = unsafe { self.0.ReleaseFrame() };
+    }
+}
+
+struct DxgiBackend {
+    dupl: Option<IDXGIOutputDuplication>,
+    width: u32,
+    height: u32,
+    got_first_frame: bool,
+    empty_first_frames: u32,
+    consecutive_recreate_failures: u32,
+    last_recreate_attempt: Instant,
+    fallback_warning: Option<String>,
+}
+
+impl DxgiBackend {
+    fn create_duplication(
+        d3d_device: &ID3D11Device,
+    ) -> Result<(IDXGIOutputDuplication, u32, u32), String> {
+        let dxgi_device: IDXGIDevice = d3d_device
+            .cast()
+            .map_err(|e| format!("获取 DXGI 设备失败: {e}"))?;
+        let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter() }
+            .map_err(|e| format!("获取 DXGI 适配器失败: {e}"))?;
+        let primary_hmon = primary_monitor();
+
+        let mut matched_output = None;
+        let mut idx = 0u32;
+        loop {
+            match unsafe { adapter.EnumOutputs(idx) } {
+                Ok(output) => {
+                    if let Ok(desc) = unsafe { output.GetDesc() } {
+                        if desc.AttachedToDesktop.as_bool() && desc.Monitor == primary_hmon {
+                            if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+                                return Err("主显示器存在屏幕旋转，回退 WGC".to_string());
+                            }
+                            matched_output = Some(output);
+                            break;
+                        }
+                    }
+                    idx += 1;
+                }
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(format!("枚举 DXGI 输出失败: {e}")),
+            }
+        }
+
+        let output = matched_output
+            .ok_or_else(|| "当前 GPU 适配器未连接主显示器，自动回退 WGC".to_string())?;
+        let output1: IDXGIOutput1 = output
+            .cast()
+            .map_err(|e| format!("获取 IDXGIOutput1 失败: {e}"))?;
+        let dupl = unsafe { output1.DuplicateOutput(d3d_device) }
+            .map_err(|e| format!("创建 DXGI 桌面复制失败: {e}"))?;
+
+        let dupl_desc = unsafe { dupl.GetDesc() };
+        if dupl_desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+            return Err("DXGI 输出存在旋转，回退 WGC".to_string());
+        }
+        if !is_supported_dxgi_format(dupl_desc.ModeDesc.Format) {
+            return Err(format!(
+                "DXGI 表面格式不支持直接零拷贝 ({:?})，回退 WGC",
+                dupl_desc.ModeDesc.Format
+            ));
+        }
+        if dupl_desc.ModeDesc.Width < 320 || dupl_desc.ModeDesc.Height < 240 {
+            return Err("DXGI 输出尺寸异常，回退 WGC".to_string());
+        }
+
+        Ok((dupl, dupl_desc.ModeDesc.Width, dupl_desc.ModeDesc.Height))
+    }
+
+    fn new(d3d_device: &ID3D11Device, fallback_warning: Option<String>) -> Result<Self, String> {
+        let (dupl, width, height) = Self::create_duplication(d3d_device)?;
+        Ok(Self {
+            dupl: Some(dupl),
+            width,
+            height,
+            got_first_frame: false,
+            empty_first_frames: 0,
+            consecutive_recreate_failures: 0,
+            last_recreate_attempt: Instant::now() - DXGI_RECREATE_COOLDOWN,
+            fallback_warning,
+        })
+    }
+}
+
+enum CaptureBackend {
+    Dxgi(DxgiBackend),
+    Wgc(WgcBackend),
+}
+
 pub struct WgcCapturer {
+    // Declare `backend` before `d3d_device` so capture sessions / duplication release before the D3D device.
+    backend: CaptureBackend,
     pub d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
     target: CaptureTarget,
     counters: Arc<LiveCounters>,
-    item: GraphicsCaptureItem,
-    frame_pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
-    session_closed: Arc<AtomicBool>,
     using_window: bool,
     fallback_access_denied: bool,
     last_window_retry_at: Instant,
     free_rx: Receiver<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)>,
     free_tx: Sender<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)>,
-    last_content_size: SizeInt32,
     last_frame_at: Instant,
     last_rebuild_at: Instant,
     pub width: u32,
@@ -129,7 +247,7 @@ impl WgcCapturer {
         let d3d_device = d3d_device.ok_or_else(|| "D3D11 设备为空".to_string())?;
         let d3d_context = d3d_context.ok_or_else(|| "D3D11 上下文为空".to_string())?;
 
-        // Enable D3D11 multithread protection so WGC and Media Foundation can safely share the device.
+        // Enable D3D11 multithread protection so capture and Media Foundation can safely share the device.
         if let Ok(mt) = d3d_device.cast::<ID3D11Multithread>() {
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
@@ -149,32 +267,126 @@ impl WgcCapturer {
             .cast()
             .map_err(|e| format!("转换 IDirect3DDevice 失败: {e}"))?;
 
-        let res = create_capture_item(target)?;
-        publish_capture_status(&counters, target, &res);
-
-        let raw_size = res
-            .item
-            .Size()
-            .map_err(|e| format!("获取捕获目标尺寸失败: {e}"))?;
-
-        // Protect encoder resolution if a game window is currently minimized (iconic 160x28 bar):
-        // use its restored placement dimensions (or primary screen size) so restoring the game
-        // later fills the full-resolution recording instead of staying locked at tiny dimensions.
-        let (enc_w_raw, enc_h_raw) =
-            if res.using_window && (raw_size.Width < 320 || raw_size.Height < 240) {
-                watcher::window_normal_size(res.active_hwnd)
-                    .unwrap_or_else(primary_screen_size)
-            } else {
-                (raw_size.Width.max(2) as u32, raw_size.Height.max(2) as u32)
-            };
+        let (backend, enc_w_raw, enc_h_raw, using_window, fallback_access_denied) = match target {
+            CaptureTarget::PrimaryMonitor => {
+                // Prefer DXGI Desktop Duplication for monitor capture: zero Windows yellow border
+                // on both Windows 10 and Windows 11 regardless of privacy/policy settings.
+                if let Ok(dxgi) = DxgiBackend::new(&d3d_device, None) {
+                    let w = dxgi.width;
+                    let h = dxgi.height;
+                    counters.set_capture_status("主显示器 (无边框)".to_string(), String::new());
+                    counters.set_border_warning(String::new());
+                    (CaptureBackend::Dxgi(dxgi), w, h, false, false)
+                } else {
+                    let res = create_capture_item(target)?;
+                    publish_capture_status(&counters, target, &res);
+                    let raw_size = res
+                        .item
+                        .Size()
+                        .map_err(|e| format!("获取捕获目标尺寸失败: {e}"))?;
+                    let pool_size = SizeInt32 {
+                        Width: raw_size.Width.max(2),
+                        Height: raw_size.Height.max(2),
+                    };
+                    let (frame_pool, session, session_closed, border_warning) =
+                        start_capture_session(&winrt_device, &res.item, pool_size)?;
+                    counters.set_border_warning(border_warning.unwrap_or_default());
+                    (
+                        CaptureBackend::Wgc(WgcBackend {
+                            _item: res.item,
+                            frame_pool,
+                            session,
+                            session_closed,
+                            last_content_size: pool_size,
+                        }),
+                        raw_size.Width.max(2) as u32,
+                        raw_size.Height.max(2) as u32,
+                        false,
+                        false,
+                    )
+                }
+            }
+            CaptureTarget::Window { hwnd, pid } => {
+                match try_create_window_item(hwnd, pid) {
+                    Ok((item, active_hwnd)) => {
+                        let raw_size = item
+                            .Size()
+                            .map_err(|e| format!("获取捕获目标尺寸失败: {e}"))?;
+                        // Protect encoder resolution if a game window is currently minimized (iconic 160x28 bar):
+                        // use its restored placement dimensions (or primary screen size) so restoring the game
+                        // later fills the full-resolution recording instead of staying locked at tiny dimensions.
+                        let (enc_w, enc_h) = if raw_size.Width < 320 || raw_size.Height < 240 {
+                            watcher::window_normal_size(active_hwnd)
+                                .unwrap_or_else(primary_screen_size)
+                        } else {
+                            (raw_size.Width.max(2) as u32, raw_size.Height.max(2) as u32)
+                        };
+                        let pool_size = SizeInt32 {
+                            Width: raw_size.Width.max(2),
+                            Height: raw_size.Height.max(2),
+                        };
+                        let (frame_pool, session, session_closed, border_warning) =
+                            start_capture_session(&winrt_device, &item, pool_size)?;
+                        counters.set_capture_status("仅游戏窗口".to_string(), String::new());
+                        counters.set_border_warning(border_warning.unwrap_or_default());
+                        (
+                            CaptureBackend::Wgc(WgcBackend {
+                                _item: item,
+                                frame_pool,
+                                session,
+                                session_closed,
+                                last_content_size: pool_size,
+                            }),
+                            enc_w,
+                            enc_h,
+                            true,
+                            false,
+                        )
+                    }
+                    Err((warning, access_denied)) => {
+                        // Window unavailable at start: fall back to primary monitor (prefer borderless DXGI).
+                        if let Ok(dxgi) = DxgiBackend::new(&d3d_device, Some(warning.clone())) {
+                            let w = dxgi.width;
+                            let h = dxgi.height;
+                            counters.set_capture_status("已回退主显示器 (无边框)".to_string(), warning);
+                            counters.set_border_warning(String::new());
+                            (CaptureBackend::Dxgi(dxgi), w, h, false, access_denied)
+                        } else {
+                            let res = create_monitor_capture_item(Some(warning), access_denied)?;
+                            publish_capture_status(&counters, target, &res);
+                            let raw_size = res
+                                .item
+                                .Size()
+                                .map_err(|e| format!("获取捕获目标尺寸失败: {e}"))?;
+                            let pool_size = SizeInt32 {
+                                Width: raw_size.Width.max(2),
+                                Height: raw_size.Height.max(2),
+                            };
+                            let (frame_pool, session, session_closed, border_warning) =
+                                start_capture_session(&winrt_device, &res.item, pool_size)?;
+                            counters.set_border_warning(border_warning.unwrap_or_default());
+                            (
+                                CaptureBackend::Wgc(WgcBackend {
+                                    _item: res.item,
+                                    frame_pool,
+                                    session,
+                                    session_closed,
+                                    last_content_size: pool_size,
+                                }),
+                                raw_size.Width.max(2) as u32,
+                                raw_size.Height.max(2) as u32,
+                                false,
+                                access_denied,
+                            )
+                        }
+                    }
+                }
+            }
+        };
 
         // H.264 / HEVC hardware encoders require even width and height.
         let width = (enc_w_raw.max(2)) & !1;
         let height = (enc_h_raw.max(2)) & !1;
-        let pool_size = SizeInt32 {
-            Width: raw_size.Width.max(2),
-            Height: raw_size.Height.max(2),
-        };
 
         // Pre-allocate a small ring of GPU-only BGRA textures (zero system RAM copies).
         let tex_desc = D3D11_TEXTURE2D_DESC {
@@ -203,27 +415,20 @@ impl WgcCapturer {
             let _ = free_tx.send((tex, rtv));
         }
 
-        let (frame_pool, session, session_closed, border_warning) =
-            start_capture_session(&winrt_device, &res.item, pool_size)?;
-        counters.set_border_warning(border_warning.unwrap_or_default());
         let now = Instant::now();
 
         Ok(Self {
+            backend,
             d3d_device,
             d3d_context,
             winrt_device,
             target,
             counters,
-            item: res.item,
-            frame_pool,
-            session,
-            session_closed,
-            using_window: res.using_window,
-            fallback_access_denied: res.access_denied,
+            using_window,
+            fallback_access_denied,
             last_window_retry_at: now,
             free_rx,
             free_tx,
-            last_content_size: pool_size,
             last_frame_at: now,
             last_rebuild_at: now,
             width,
@@ -231,17 +436,27 @@ impl WgcCapturer {
         })
     }
 
+    #[cfg(test)]
+    pub fn is_using_dxgi(&self) -> bool {
+        matches!(self.backend, CaptureBackend::Dxgi(_))
+    }
+
     /// Rebuild the WGC item + frame pool + session in-place (reusing the same D3D11 device & texture pool)
     /// to recover from exclusive-fullscreen transitions, DWM resets, or closed window handles.
-    fn rebuild_session(&mut self) -> Result<(), String> {
+    fn rebuild_wgc_session(&mut self) -> Result<(), String> {
         self.last_rebuild_at = Instant::now();
-        let _ = self.session.Close();
-        let _ = self.frame_pool.Close();
+        let fallback_size = match &self.backend {
+            CaptureBackend::Wgc(wgc) => wgc.last_content_size,
+            CaptureBackend::Dxgi(_) => SizeInt32 {
+                Width: self.width as i32,
+                Height: self.height as i32,
+            },
+        };
 
         let res = create_capture_item(self.target)?;
         publish_capture_status(&self.counters, self.target, &res);
 
-        let raw_size = res.item.Size().unwrap_or(self.last_content_size);
+        let raw_size = res.item.Size().unwrap_or(fallback_size);
         let pool_size = SizeInt32 {
             Width: raw_size.Width.max(2),
             Height: raw_size.Height.max(2),
@@ -251,13 +466,44 @@ impl WgcCapturer {
         self.counters
             .set_border_warning(border_warning.unwrap_or_default());
 
-        self.item = res.item;
-        self.frame_pool = frame_pool;
-        self.session = session;
-        self.session_closed = session_closed;
+        self.backend = CaptureBackend::Wgc(WgcBackend {
+            _item: res.item,
+            frame_pool,
+            session,
+            session_closed,
+            last_content_size: pool_size,
+        });
         self.using_window = res.using_window;
         self.fallback_access_denied = res.access_denied;
-        self.last_content_size = pool_size;
+        Ok(())
+    }
+
+    /// Seamless runtime fallback from DXGI Desktop Duplication to WGC monitor capture if DXGI
+    /// stays unavailable (e.g. display switched to HDR/rotated or protected desktop permanently).
+    fn fallback_dxgi_to_wgc(&mut self, fallback_warning: Option<String>) -> Result<(), String> {
+        self.last_rebuild_at = Instant::now();
+        let res = create_monitor_capture_item(fallback_warning, self.fallback_access_denied)?;
+        publish_capture_status(&self.counters, self.target, &res);
+        let raw_size = res.item.Size().unwrap_or(SizeInt32 {
+            Width: self.width as i32,
+            Height: self.height as i32,
+        });
+        let pool_size = SizeInt32 {
+            Width: raw_size.Width.max(2),
+            Height: raw_size.Height.max(2),
+        };
+        let (frame_pool, session, session_closed, border_warning) =
+            start_capture_session(&self.winrt_device, &res.item, pool_size)?;
+        self.counters
+            .set_border_warning(border_warning.unwrap_or_default());
+        self.backend = CaptureBackend::Wgc(WgcBackend {
+            _item: res.item,
+            frame_pool,
+            session,
+            session_closed,
+            last_content_size: pool_size,
+        });
+        self.using_window = false;
         Ok(())
     }
 
@@ -290,7 +536,11 @@ impl WgcCapturer {
             interop.CreateForWindow::<GraphicsCaptureItem>(HWND(cand_hwnd as *mut core::ffi::c_void))
         } {
             Ok(new_item) => {
-                let raw_size = new_item.Size().unwrap_or(self.last_content_size);
+                let fallback_size = SizeInt32 {
+                    Width: self.width as i32,
+                    Height: self.height as i32,
+                };
+                let raw_size = new_item.Size().unwrap_or(fallback_size);
                 if raw_size.Width < 200 || raw_size.Height < 150 {
                     return;
                 }
@@ -299,23 +549,24 @@ impl WgcCapturer {
                 {
                     self.counters
                         .set_border_warning(border_warning.unwrap_or_default());
-                    let _ = self.session.Close();
-                    let _ = self.frame_pool.Close();
-                    self.item = new_item;
-                    self.frame_pool = frame_pool;
-                    self.session = session;
-                    self.session_closed = session_closed;
+                    self.backend = CaptureBackend::Wgc(WgcBackend {
+                        _item: new_item,
+                        frame_pool,
+                        session,
+                        session_closed,
+                        last_content_size: raw_size,
+                    });
                     self.using_window = true;
-                    self.last_content_size = raw_size;
                     self.last_rebuild_at = Instant::now();
-                    self.counters.set_capture_status("仅游戏窗口".to_string(), String::new());
+                    self.counters
+                        .set_capture_status("仅游戏窗口".to_string(), String::new());
                 }
             }
             Err(e) => {
                 if (e.code().0 as u32) == HRESULT_E_ACCESSDENIED {
                     self.fallback_access_denied = true;
                     self.counters.set_capture_status(
-                        "已回退主显示器".to_string(),
+                        "已回退主显示器 (无边框)".to_string(),
                         "目标游戏为管理员权限，普通权限 Vigil 无法捕获其窗口（请以管理员身份运行 Vigil）"
                             .to_string(),
                     );
@@ -324,29 +575,166 @@ impl WgcCapturer {
         }
     }
 
-    /// Copy the latest WGC frame GPU-to-GPU into a free texture from our pool (zero CPU copies,
-    /// zero concurrent overwrite races). Automatically recovers if WGC stalls or closes.
+    /// Copy the latest captured frame GPU-to-GPU into a free texture from our pool (zero CPU copies,
+    /// zero concurrent overwrite races). Automatically recovers if capture stalls or mode-switches.
     pub fn try_grab_gpu_texture(&mut self) -> Result<GrabOutcome, String> {
         self.try_upgrade_to_window_capture();
 
-        let mut need_rebuild = self.session_closed.load(Ordering::Acquire);
-        let mut latest = None;
+        match self.backend {
+            CaptureBackend::Dxgi(_) => self.try_grab_dxgi_texture(),
+            CaptureBackend::Wgc(_) => self.try_grab_wgc_texture(),
+        }
+    }
 
-        if !need_rebuild {
-            loop {
-                match self.frame_pool.TryGetNextFrame() {
-                    Ok(frame) => {
-                        if let Some(prev) = latest.replace(frame) {
-                            let _ = prev.Close();
+    fn try_grab_dxgi_texture(&mut self) -> Result<GrabOutcome, String> {
+        let mut fallback_to_wgc: Option<Option<String>> = None;
+
+        let outcome = 'dxgi_blk: {
+            let CaptureBackend::Dxgi(dxgi) = &mut self.backend else {
+                break 'dxgi_blk Ok(GrabOutcome::NoNewFrame);
+            };
+
+            if dxgi.dupl.is_none() {
+                if dxgi.last_recreate_attempt.elapsed() < DXGI_RECREATE_COOLDOWN {
+                    break 'dxgi_blk Ok(GrabOutcome::NoNewFrame);
+                }
+                dxgi.last_recreate_attempt = Instant::now();
+                match DxgiBackend::create_duplication(&self.d3d_device) {
+                    Ok((new_dupl, w, h)) => {
+                        dxgi.dupl = Some(new_dupl);
+                        dxgi.width = w;
+                        dxgi.height = h;
+                        dxgi.got_first_frame = false;
+                        dxgi.empty_first_frames = 0;
+                        dxgi.consecutive_recreate_failures = 0;
+                    }
+                    Err(_) => {
+                        dxgi.consecutive_recreate_failures += 1;
+                        if dxgi.consecutive_recreate_failures >= DXGI_MAX_RECREATE_FAILURES {
+                            fallback_to_wgc = Some(dxgi.fallback_warning.clone());
+                        }
+                        break 'dxgi_blk Ok(GrabOutcome::NoNewFrame);
+                    }
+                }
+            }
+
+            let Some(dupl) = dxgi.dupl.as_ref() else {
+                break 'dxgi_blk Ok(GrabOutcome::NoNewFrame);
+            };
+
+            let timeout_ms = if dxgi.got_first_frame { 0 } else { 50 };
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+
+            match unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) } {
+                Ok(()) => {
+                    // Always release the DXGI duplication frame before returning or dropping `dupl`.
+                    let _release_guard = FrameReleaseGuard(dupl);
+
+                    // Skip pointer-only updates once we already have an initial desktop frame.
+                    // On initial acquisition, tolerate up to 3 metadata-only frames before accepting
+                    // the static desktop surface so we avoid capturing a transient blank first frame.
+                    if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
+                        if dxgi.got_first_frame {
+                            break 'dxgi_blk Ok(GrabOutcome::NoNewFrame);
+                        }
+                        if dxgi.empty_first_frames < 3 {
+                            dxgi.empty_first_frames += 1;
+                            break 'dxgi_blk Ok(GrabOutcome::NoNewFrame);
                         }
                     }
-                    Err(e) => {
-                        // Normal "no frame available" returns HRESULT(0) (S_OK + null surface).
-                        // Any non-zero HRESULT means the pool/session/device errored out.
-                        if e.code().0 != 0 {
-                            need_rebuild = true;
+
+                    let Some(res) = resource else {
+                        break 'dxgi_blk Ok(GrabOutcome::NoNewFrame);
+                    };
+                    let src_tex: ID3D11Texture2D = match res.cast() {
+                        Ok(t) => t,
+                        Err(_) => break 'dxgi_blk Ok(GrabOutcome::NoNewFrame),
+                    };
+
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { src_tex.GetDesc(&mut src_desc) };
+                    if !is_supported_dxgi_format(src_desc.Format) {
+                        drop(_release_guard);
+                        dxgi.dupl = None;
+                        fallback_to_wgc = Some(dxgi.fallback_warning.clone());
+                        break 'dxgi_blk Ok(GrabOutcome::NoNewFrame);
+                    }
+
+                    let Ok((dst_tex, dst_rtv)) = self.free_rx.try_recv() else {
+                        break 'dxgi_blk Ok(GrabOutcome::PoolExhausted);
+                    };
+                    let pooled = PooledTexture {
+                        texture: dst_tex,
+                        rtv: dst_rtv,
+                        return_tx: self.free_tx.clone(),
+                    };
+
+                    copy_src_to_pooled(
+                        &self.d3d_context,
+                        &src_tex,
+                        &src_desc,
+                        &pooled,
+                        self.width,
+                        self.height,
+                    );
+                    dxgi.got_first_frame = true;
+                    dxgi.empty_first_frames = 0;
+                    dxgi.consecutive_recreate_failures = 0;
+                    self.last_frame_at = Instant::now();
+                    Ok(GrabOutcome::Frame(pooled))
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(GrabOutcome::NoNewFrame),
+                Err(e) => {
+                    // Release old duplication before recreating (handles UAC, exclusive fullscreen,
+                    // resolution changes, RDP/session switches).
+                    let recoverable = is_dxgi_recreate_hr(e.code());
+                    dxgi.dupl = None;
+                    dxgi.got_first_frame = false;
+                    dxgi.empty_first_frames = 0;
+                    if !recoverable {
+                        dxgi.consecutive_recreate_failures += 1;
+                        if dxgi.consecutive_recreate_failures >= DXGI_MAX_RECREATE_FAILURES {
+                            fallback_to_wgc = Some(dxgi.fallback_warning.clone());
                         }
-                        break;
+                    } else if dxgi.consecutive_recreate_failures == 0 {
+                        // Allow immediate first recreation on mode switch without waiting 250ms.
+                        dxgi.last_recreate_attempt = Instant::now() - DXGI_RECREATE_COOLDOWN;
+                    }
+                    Ok(GrabOutcome::NoNewFrame)
+                }
+            }
+        };
+
+        if let Some(warn) = fallback_to_wgc {
+            let _ = self.fallback_dxgi_to_wgc(warn);
+        }
+        outcome
+    }
+
+    fn try_grab_wgc_texture(&mut self) -> Result<GrabOutcome, String> {
+        let mut need_rebuild = false;
+        let mut latest = None;
+        let mut recreate_size: Option<SizeInt32> = None;
+
+        if let CaptureBackend::Wgc(wgc) = &mut self.backend {
+            need_rebuild = wgc.session_closed.load(Ordering::Acquire);
+            if !need_rebuild {
+                loop {
+                    match wgc.frame_pool.TryGetNextFrame() {
+                        Ok(frame) => {
+                            if let Some(prev) = latest.replace(frame) {
+                                let _ = prev.Close();
+                            }
+                        }
+                        Err(e) => {
+                            // Normal "no frame available" returns HRESULT(0) (S_OK + null surface).
+                            // Any non-zero HRESULT means the pool/session/device errored out.
+                            if e.code().0 != 0 {
+                                need_rebuild = true;
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -356,7 +744,7 @@ impl WgcCapturer {
             let stalled = self.last_frame_at.elapsed() >= STALL_REBUILD_THRESHOLD
                 && self.last_rebuild_at.elapsed() >= STALL_REBUILD_THRESHOLD;
             if need_rebuild || stalled {
-                let _ = self.rebuild_session();
+                let _ = self.rebuild_wgc_session();
             }
             return Ok(GrabOutcome::NoNewFrame);
         }
@@ -366,14 +754,15 @@ impl WgcCapturer {
 
         // Check if content size changed, but defer `frame_pool.Recreate` until AFTER `frame.Close()`.
         // Calling `Recreate` while holding an open frame can permanently stall FreeThreaded pools!
-        let mut recreate_size: Option<SizeInt32> = None;
-        if let Ok(content_size) = frame.ContentSize() {
-            if content_size.Width > 0
-                && content_size.Height > 0
-                && (content_size.Width != self.last_content_size.Width
-                    || content_size.Height != self.last_content_size.Height)
-            {
-                recreate_size = Some(content_size);
+        if let CaptureBackend::Wgc(wgc) = &self.backend {
+            if let Ok(content_size) = frame.ContentSize() {
+                if content_size.Width > 0
+                    && content_size.Height > 0
+                    && (content_size.Width != wgc.last_content_size.Width
+                        || content_size.Height != wgc.last_content_size.Height)
+                {
+                    recreate_size = Some(content_size);
+                }
             }
         }
 
@@ -399,63 +788,98 @@ impl WgcCapturer {
 
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_tex.GetDesc(&mut src_desc) };
-
-            let copy_w = self.width.min(src_desc.Width);
-            let copy_h = self.height.min(src_desc.Height);
-            let src_box = D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: copy_w,
-                bottom: copy_h,
-                back: 1,
-            };
-
-            unsafe {
-                // Clear borders to black if captured window shrunk below encoder dimensions.
-                if copy_w < self.width || copy_h < self.height {
-                    if let Some(ref rtv) = pooled.rtv {
-                        self.d3d_context
-                            .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
-                    }
-                }
-                self.d3d_context.CopySubresourceRegion(
-                    &pooled.texture,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &src_tex,
-                    0,
-                    Some(&src_box),
-                );
-                self.d3d_context.Flush();
-            }
+            copy_src_to_pooled(
+                &self.d3d_context,
+                &src_tex,
+                &src_desc,
+                &pooled,
+                self.width,
+                self.height,
+            );
             Ok(())
         })();
 
         let _ = frame.Close();
 
         if let Some(new_size) = recreate_size {
-            if self
-                .frame_pool
-                .Recreate(
-                    &self.winrt_device,
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    WGC_FRAME_POOL_BUFFERS,
-                    new_size,
-                )
-                .is_ok()
-            {
-                self.last_content_size = new_size;
+            let recreated = if let CaptureBackend::Wgc(wgc) = &mut self.backend {
+                if wgc
+                    .frame_pool
+                    .Recreate(
+                        &self.winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        WGC_FRAME_POOL_BUFFERS,
+                        new_size,
+                    )
+                    .is_ok()
+                {
+                    wgc.last_content_size = new_size;
+                    true
+                } else {
+                    false
+                }
             } else {
-                let _ = self.rebuild_session();
+                true
+            };
+            if !recreated {
+                let _ = self.rebuild_wgc_session();
             }
         }
 
         copy_res?;
         Ok(GrabOutcome::Frame(pooled))
     }
+}
+
+fn copy_src_to_pooled(
+    d3d_context: &ID3D11DeviceContext,
+    src_tex: &ID3D11Texture2D,
+    src_desc: &D3D11_TEXTURE2D_DESC,
+    pooled: &PooledTexture,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let copy_w = dst_w.min(src_desc.Width);
+    let copy_h = dst_h.min(src_desc.Height);
+    let src_box = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: copy_w,
+        bottom: copy_h,
+        back: 1,
+    };
+
+    unsafe {
+        // Clear borders to black if captured surface shrunk below encoder dimensions.
+        if copy_w < dst_w || copy_h < dst_h {
+            if let Some(ref rtv) = pooled.rtv {
+                d3d_context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+        d3d_context.CopySubresourceRegion(
+            &pooled.texture,
+            0,
+            0,
+            0,
+            0,
+            src_tex,
+            0,
+            Some(&src_box),
+        );
+        d3d_context.Flush();
+    }
+}
+
+fn is_supported_dxgi_format(fmt: DXGI_FORMAT) -> bool {
+    fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+}
+
+fn is_dxgi_recreate_hr(hr: windows::core::HRESULT) -> bool {
+    hr == DXGI_ERROR_ACCESS_LOST
+        || hr == DXGI_ERROR_INVALID_CALL
+        || hr == DXGI_ERROR_SESSION_DISCONNECTED
+        || (hr.0 as u32) == HRESULT_E_ACCESSDENIED
 }
 
 fn publish_capture_status(
@@ -605,81 +1029,76 @@ fn start_capture_session(
     Ok((frame_pool, session, closed_flag, border_warning))
 }
 
-impl Drop for WgcCapturer {
-    fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.frame_pool.Close();
+fn try_create_window_item(
+    hwnd: isize,
+    pid: u32,
+) -> Result<(GraphicsCaptureItem, isize), (String, bool)> {
+    let interop: IGraphicsCaptureItemInterop =
+        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| (format!("获取 IGraphicsCaptureItemInterop 失败: {e}"), false))?;
+    let eff_hwnd = resolve_target_hwnd(hwnd, pid);
+    if eff_hwnd == 0 {
+        return Err((
+            "开录时未找到游戏可见窗口（可能最小化或加载中），已暂回退主显示器并将在切回游戏后自动切回窗口捕获"
+                .to_string(),
+            false,
+        ));
+    }
+    let win_hwnd = HWND(eff_hwnd as *mut core::ffi::c_void);
+    match unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(win_hwnd) } {
+        Ok(item) => Ok((item, eff_hwnd)),
+        Err(e) => {
+            if (e.code().0 as u32) == HRESULT_E_ACCESSDENIED {
+                Err((
+                    "目标游戏为管理员权限，普通权限 Vigil 无法捕获其窗口（已暂回退主显示器，请以管理员身份运行 Vigil）"
+                        .to_string(),
+                    true,
+                ))
+            } else {
+                Err((
+                    format!(
+                        "游戏窗口捕获暂不可用 ({})，已暂回退主显示器并将在窗口恢复后自动切回",
+                        e.code()
+                    ),
+                    false,
+                ))
+            }
+        }
     }
 }
 
-fn create_capture_item(target: CaptureTarget) -> Result<CaptureItemResult, String> {
+fn create_monitor_capture_item(
+    fallback_warning: Option<String>,
+    access_denied: bool,
+) -> Result<CaptureItemResult, String> {
     let interop: IGraphicsCaptureItemInterop =
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| format!("获取 IGraphicsCaptureItemInterop 失败: {e}"))?;
+    let hmon = primary_monitor();
+    let item = unsafe { interop.CreateForMonitor(hmon) }
+        .map_err(|e| format!("创建显示器 WGC 捕获项失败: {e}"))?;
+    Ok(CaptureItemResult {
+        item,
+        using_window: false,
+        fallback_warning,
+        access_denied,
+    })
+}
 
+fn create_capture_item(target: CaptureTarget) -> Result<CaptureItemResult, String> {
     match target {
-        CaptureTarget::Window { hwnd, pid } => {
-            let eff_hwnd = resolve_target_hwnd(hwnd, pid);
-            let mut access_denied = false;
-            let warning: Option<String>;
-
-            if eff_hwnd != 0 {
-                let win_hwnd = HWND(eff_hwnd as *mut core::ffi::c_void);
-                match unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(win_hwnd) } {
-                    Ok(item) => {
-                        return Ok(CaptureItemResult {
-                            item,
-                            using_window: true,
-                            active_hwnd: eff_hwnd,
-                            fallback_warning: None,
-                            access_denied: false,
-                        });
-                    }
-                    Err(e) => {
-                        if (e.code().0 as u32) == HRESULT_E_ACCESSDENIED {
-                            access_denied = true;
-                            warning = Some(
-                                "目标游戏为管理员权限，普通权限 Vigil 无法捕获其窗口（已暂回退主显示器，请以管理员身份运行 Vigil）"
-                                    .to_string(),
-                            );
-                        } else {
-                            warning = Some(format!(
-                                "游戏窗口捕获暂不可用 ({})，已暂回退主显示器并将在窗口恢复后自动切回",
-                                e.code()
-                            ));
-                        }
-                    }
-                }
-            } else {
-                warning = Some(
-                    "开录时未找到游戏可见窗口（可能最小化或加载中），已暂回退主显示器并将在切回游戏后自动切回窗口捕获"
-                        .to_string(),
-                );
-            }
-
-            let hmon = primary_monitor();
-            let item = unsafe { interop.CreateForMonitor(hmon) }
-                .map_err(|e| format!("创建显示器 WGC 捕获项失败: {e}"))?;
-            Ok(CaptureItemResult {
+        CaptureTarget::Window { hwnd, pid } => match try_create_window_item(hwnd, pid) {
+            Ok((item, _)) => Ok(CaptureItemResult {
                 item,
-                using_window: false,
-                active_hwnd: 0,
-                fallback_warning: warning,
-                access_denied,
-            })
-        }
-        CaptureTarget::PrimaryMonitor => {
-            let hmon = primary_monitor();
-            let item = unsafe { interop.CreateForMonitor(hmon) }
-                .map_err(|e| format!("创建显示器 WGC 捕获项失败: {e}"))?;
-            Ok(CaptureItemResult {
-                item,
-                using_window: false,
-                active_hwnd: 0,
+                using_window: true,
                 fallback_warning: None,
                 access_denied: false,
-            })
-        }
+            }),
+            Err((warning, access_denied)) => {
+                create_monitor_capture_item(Some(warning), access_denied)
+            }
+        },
+        CaptureTarget::PrimaryMonitor => create_monitor_capture_item(None, false),
     }
 }
 
@@ -696,6 +1115,7 @@ fn primary_screen_size() -> (u32, u32) {
         (1920, 1080)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +1158,47 @@ mod tests {
         let elapsed = t0.elapsed();
         println!("request_borderless_access => {res:?} in {elapsed:?}");
         assert!(elapsed < BORDERLESS_ACCESS_TIMEOUT);
+    }
+
+    #[test]
+    fn live_primary_monitor_prefers_borderless_dxgi_and_grabs_frame() {
+        let co = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let counters = Arc::new(LiveCounters::new());
+        let mut cap = WgcCapturer::new(CaptureTarget::PrimaryMonitor, counters.clone())
+            .expect("PrimaryMonitor capturer should initialize");
+
+        let using_dxgi = cap.is_using_dxgi();
+        let mode_label = counters.capture_mode_label.lock().unwrap().clone();
+        let border_warn = counters.border_warning.lock().unwrap().clone();
+        println!(
+            "PrimaryMonitor backend: dxgi={using_dxgi}, {}x{}, mode={mode_label:?}, border_warn={border_warn:?}",
+            cap.width, cap.height
+        );
+        assert!(cap.width >= 320 && cap.height >= 240);
+        if using_dxgi {
+            assert!(
+                border_warn.is_empty(),
+                "DXGI capture must never emit a WGC yellow-border warning"
+            );
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut grabbed = None;
+        while Instant::now() < deadline {
+            match cap.try_grab_gpu_texture().expect("grab failed") {
+                GrabOutcome::Frame(tex) => {
+                    grabbed = Some(tex);
+                    break;
+                }
+                GrabOutcome::NoNewFrame => std::thread::sleep(Duration::from_millis(10)),
+                GrabOutcome::PoolExhausted => panic!("pool exhausted on first grab"),
+            }
+        }
+        assert!(grabbed.is_some(), "should capture at least one GPU frame");
+        drop(grabbed);
+        drop(cap);
+        if co.is_ok() {
+            unsafe { CoUninitialize() };
+        }
     }
 }

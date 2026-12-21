@@ -295,7 +295,21 @@ pub fn delete_recording(path: &str) -> Result<(), String> {
     let _ = fs::remove_file(format!("{path}.wave.json"));
     let _ = fs::remove_file(format!("{path}.wave2.json"));
     let _ = fs::remove_file(format!("{path}.wave3.bin"));
-    fs::remove_file(path).map_err(|e| format!("删除文件失败: {e}"))
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 7 => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("删除文件失败: {e}")),
+        }
+    }
+    Err(format!(
+        "删除文件失败: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 pub fn open_with_default_player(path: &str) -> Result<(), String> {

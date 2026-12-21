@@ -110,16 +110,20 @@ impl ClipLiteApp {
                                     .font_semibold()
                                     .text_color(p.text_primary)
                                     .child("← 返回录像库")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.preview_gen = this.preview_gen.wrapping_add(1);
+                                        this.waveform_cancel
+                                            .store(true, std::sync::atomic::Ordering::Release);
                                         this.preview_playing = false;
                                         this.preview_dragging = false;
                                         this.preview_player = None;
                                         this.selected_clip = None;
-                                        this.preview_image = None;
+                                        if let Some(old) = this.preview_image.take() {
+                                            let _ = window.drop_image(old);
+                                        }
                                         this.clip_marks.clear();
                                         this.marks_loading = false;
-                                        this.clip_waveform.clear();
+                                        this.clip_waveform = Arc::new(Vec::new());
                                         this.waveform_loading = false;
                                         this.stitch_segments.clear();
                                         this.last_trimmed_path = None;
@@ -1163,7 +1167,7 @@ impl ClipLiteApp {
                             )
                             // Track 2: Electric Violet Symmetric Audio Waveform (Synced to Zoom)
                             .when(!self.clip_waveform.is_empty() || self.waveform_loading, |el| {
-                                let wf = self.clip_waveform.clone();
+                                let wf = Arc::clone(&self.clip_waveform);
                                 let playhead_frac =
                                     ((playhead - view_s) / view_span).clamp(0.0, 0.996) as f32;
                                 let show_playhead_line =
@@ -1309,8 +1313,10 @@ impl ClipLiteApp {
                                                                             .clamp(
                                                                                 b0 + 1, total_bins,
                                                                             );
+                                                                        let step = ((b1 - b0) / 8).max(1);
                                                                         wf_paint[b0..b1]
                                                                             .iter()
+                                                                            .step_by(step)
                                                                             .copied()
                                                                             .fold(0.0f32, f32::max)
                                                                     };
