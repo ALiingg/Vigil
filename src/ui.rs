@@ -127,6 +127,12 @@ enum TrimExportMode {
     Max25MB,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TheaterRightTab {
+    Playlist,
+    Highlights,
+}
+
 #[derive(Clone)]
 struct FpsPoint {
     label: SharedString,
@@ -432,6 +438,10 @@ pub struct ClipLiteApp {
     preview_playing: bool,
     preview_fullscreen: bool,
     preview_dragging: bool,
+    theater_trim_open: bool,
+    theater_audio_open: bool,
+    theater_right_tab: TheaterRightTab,
+    theater_confirm_delete: bool,
     preview_volume: f32,
     preview_muted: bool,
     slider_preview_vol: Entity<SliderState>,
@@ -872,6 +882,10 @@ impl ClipLiteApp {
             preview_playing: false,
             preview_fullscreen: false,
             preview_dragging: false,
+            theater_trim_open: false,
+            theater_audio_open: false,
+            theater_right_tab: TheaterRightTab::Playlist,
+            theater_confirm_delete: false,
             preview_volume: 1.0,
             preview_muted: false,
             slider_preview_vol,
@@ -964,7 +978,8 @@ impl ClipLiteApp {
             app.settings_section = SettingsSection::About;
             app.update_banner_dismissed = false;
             app.check_for_updates(true, window, cx);
-        } else if app.draft.auto_check_updates {
+        } else {
+            // Always run a fresh silent ETag update check on every app launch.
             app.check_for_updates(false, window, cx);
         }
 
@@ -997,9 +1012,10 @@ impl ClipLiteApp {
         let token = self.input_update_token.read(cx).value().trim().to_string();
 
         cx.spawn_in(window, async move |this, cx| {
+            // Bypass the 30-min local cooldown on launch & manual checks; ETag 304 uses 0 GitHub quota.
             let res = cx
                 .background_executor()
-                .spawn(async move { updater::check_for_updates(manual, &repo, &token) })
+                .spawn(async move { updater::check_for_updates(true, &repo, &token) })
                 .await;
             let _ = this.update_in(cx, |this, _win, cx| {
                 this.update_checking = false;
@@ -1973,6 +1989,9 @@ impl ClipLiteApp {
         self.playhead_sec = 0.0;
         self.preview_playing = false;
         self.preview_dragging = false;
+        self.theater_trim_open = false;
+        self.theater_audio_open = false;
+        self.theater_confirm_delete = false;
         self.play_until_sec = None;
         if let Some(old) = self.preview_image.take() {
             let _ = window.drop_image(old);
@@ -2627,6 +2646,45 @@ impl ClipLiteApp {
             }
         }
         cx.notify();
+    }
+
+    fn add_theater_bookmark(&mut self, cx: &mut Context<Self>) {
+        let Some(ref clip) = self.selected_clip else {
+            return;
+        };
+        let ts = self.playhead_sec.max(0.0);
+        let path = clip.path.clone();
+        match r6_rec::append_manual_mark(&path, ts) {
+            Ok(idx) => {
+                let mark = HighlightMark {
+                    video_sec: ts,
+                    kind: "manual".to_string(),
+                    round: 0,
+                    clock_str: format_timecode(ts),
+                    label: format!("高光标记 #{idx}"),
+                };
+                self.clip_marks.push(mark);
+                self.clip_marks.sort_by(|a, b| {
+                    a.video_sec
+                        .partial_cmp(&b.video_sec)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let hl_cnt = self
+                    .clip_marks
+                    .iter()
+                    .filter(|m| m.kind == "kill" || m.kind == "manual")
+                    .count();
+                self.marks_badge_cache.insert(path, hl_cnt);
+                self.show_toast(
+                    format!("★ 已在 {} 添加高光标记 #{idx}", format_timecode(ts)),
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.show_toast(format!("添加高光标记失败：{e}"), true, cx);
+            }
+        }
     }
 
     fn toggle_clip_favorite(&mut self, filename: &str, cx: &mut Context<Self>) {
@@ -5728,16 +5786,20 @@ impl ClipLiteApp {
             0.0
         };
 
-        // Insights Capture style full-canvas dedicated Theater & Timeline Editor when a clip is open
+        // Insights Capture style full-bleed edge-to-edge Cinema Theater when a clip is open
         if let Some(ref clip) = self.selected_clip {
-            return EffectTransition::new(Duration::from_millis(180))
+            return EffectTransition::new(Duration::from_millis(160))
                 .ease(ease_out_cubic)
-                .slide_y(px(8.), px(0.))
                 .fade(0.0, 1.0)
                 .apply(
                     div()
                         .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .h_full()
                         .w_full()
+                        .flex()
+                        .flex_col()
                         .child(self.render_trim_share_panel(clip, viewport, p, cx)),
                     ("trim-panel-anim", self.preview_gen),
                 )
@@ -11420,6 +11482,7 @@ impl Render for ClipLiteApp {
                         } else {
                             end_v
                         };
+                        this.theater_trim_open = true;
                         this.set_trim_range(new_s, new_e, window, cx);
                         cx.stop_propagation();
                     }
@@ -11437,6 +11500,7 @@ impl Render for ClipLiteApp {
                         } else {
                             start_v
                         };
+                        this.theater_trim_open = true;
                         this.set_trim_range(new_s, new_e, window, cx);
                         cx.stop_propagation();
                     }
@@ -11454,6 +11518,9 @@ impl Render for ClipLiteApp {
                         this.preview_playing = false;
                         this.preview_fullscreen = false;
                         this.preview_dragging = false;
+                        this.theater_trim_open = false;
+                        this.theater_audio_open = false;
+                        this.theater_confirm_delete = false;
                         this.waveform_cancel
                             .store(true, std::sync::atomic::Ordering::Release);
                         this.preview_player = None;
@@ -11939,8 +12006,10 @@ impl Render for ClipLiteApp {
                             ),
                     )
                     .child({
+                        let is_theater =
+                            self.tab == NavTab::Clips && self.selected_clip.is_some();
                         let split_scroll = matches!(self.tab, NavTab::Settings)
-                            || (self.tab == NavTab::Clips && self.selected_clip.is_none());
+                            || self.tab == NavTab::Clips;
                         let tab_body = match self.tab {
                             NavTab::Overview => self.render_overview(&p, cx).into_any_element(),
                             NavTab::Clips => {
@@ -11959,7 +12028,7 @@ impl Render for ClipLiteApp {
                                 .min_h_0()
                                 .h_full()
                                 .overflow_hidden()
-                                .p_4()
+                                .when(!is_theater, |el| el.p_4())
                                 .flex()
                                 .flex_col()
                                 .child(
@@ -12002,8 +12071,9 @@ impl Render for ClipLiteApp {
                         }
                     }),
             )
-            // 4. Argus-style Bottom Telemetry Status Bar
-            .child(
+            // 4. Argus-style Bottom Telemetry Status Bar (hidden inside full-bleed Preview Theater)
+            .when(!(self.tab == NavTab::Clips && self.selected_clip.is_some()), |el| {
+                el.child(
                 div()
                     .h(px(28.))
                     .px_3p5()
@@ -12138,6 +12208,7 @@ impl Render for ClipLiteApp {
                             ),
                     ),
             )
+            })
             })
             .when_some(self.toast_msg.clone(), |el, (msg, is_err, _)| {
                 let tone = if is_err { p.danger } else { p.success };

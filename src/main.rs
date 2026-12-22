@@ -70,13 +70,28 @@ fn run_ui_process() {
                 cx,
             );
 
+            let default_size = if let Some(disp) = cx.primary_display() {
+                let db = disp.bounds().size;
+                let max_w = (f32::from(db.width) - 72.0).max(960.0);
+                let max_h = (f32::from(db.height) - 88.0).max(640.0);
+                let w = (f32::from(db.width) * 0.84)
+                    .clamp(1280.0, 1680.0)
+                    .min(max_w);
+                let h = (f32::from(db.height) * 0.84)
+                    .clamp(760.0, 1000.0)
+                    .min(max_h);
+                size(px(w.round()), px(h.round()))
+            } else {
+                size(px(1480.), px(900.))
+            };
+
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1120.), px(720.)),
+                    default_size,
                     cx,
                 ))),
-                window_min_size: Some(size(px(900.), px(600.))),
+                window_min_size: Some(size(px(960.), px(640.))),
                 window_background: WindowBackgroundAppearance::Opaque,
                 ..TitleBar::window_options()
             };
@@ -280,12 +295,14 @@ fn run_tray_host(open_ui_on_start: bool) {
         }
     }
 
-    // Lightweight background release watcher (runs 12s after startup, then every 6h)
+    // Lightweight background release watcher (runs once right after startup, then every 6h)
     let update_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (update_tx, update_rx) = std::sync::mpsc::channel::<Option<updater::ReleaseInfo>>();
     {
         let eng_u = engine.clone();
         let stop_u = update_stop.clone();
+        let startup_delay = if open_ui_on_start { 5 } else { 2 };
+        let force_on_startup = !open_ui_on_start;
         std::thread::spawn(move || {
             let sleep_interruptible = |secs: u64, stop: &std::sync::atomic::AtomicBool| -> bool {
                 for _ in 0..secs {
@@ -297,13 +314,17 @@ fn run_tray_host(open_ui_on_start: bool) {
                 !stop.load(std::sync::atomic::Ordering::Acquire)
             };
 
-            if !sleep_interruptible(12, &stop_u) {
+            if !sleep_interruptible(startup_delay, &stop_u) {
                 return;
             }
+            let mut is_first_check = true;
             loop {
                 let cfg = eng_u.snapshot().config;
-                if cfg.auto_check_updates {
-                    if let Ok(res) = updater::check_for_updates(false, &cfg.update_repo, &cfg.update_github_token) {
+                if is_first_check || cfg.auto_check_updates {
+                    let force = is_first_check && force_on_startup;
+                    if let Ok(res) =
+                        updater::check_for_updates(force, &cfg.update_repo, &cfg.update_github_token)
+                    {
                         match res {
                             updater::UpdateCheckResult::Available { release, .. }
                                 if release.version != cfg.ignored_update_version =>
@@ -316,6 +337,7 @@ fn run_tray_host(open_ui_on_start: bool) {
                         }
                     }
                 }
+                is_first_check = false;
                 if !sleep_interruptible(6 * 3600, &stop_u) {
                     break;
                 }
