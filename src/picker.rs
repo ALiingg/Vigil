@@ -1,4 +1,4 @@
-//! Isolated Windows native folder picker (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
+//! Isolated Windows native folder and background image pickers.
 //!
 //! Inspired by Arke's `picker.rs`: because `IFileOpenDialog` loads third-party Windows shell
 //! extensions into the host process, Vigil spawns a short-lived child (`Vigil.exe --pick-folder`)
@@ -16,11 +16,14 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST};
 use windows::Win32::UI::Shell::{
     FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
     IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
+
+pub const PICK_WALLPAPER_ARG: &str = "--pick-wallpaper";
 
 pub const PICK_FOLDER_ARG: &str = "--pick-folder";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -28,9 +31,17 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Spawn an isolated `Vigil.exe --pick-folder` child and return the chosen folder path (or `None` if canceled).
 /// Run this on a background thread so the GPUI UI thread never blocks while the user browses.
 pub fn pick_folder_blocking(title: &str, initial_dir: &str) -> Option<String> {
+    pick_blocking(PICK_FOLDER_ARG, title, initial_dir)
+}
+
+pub fn pick_wallpaper_blocking() -> Option<String> {
+    pick_blocking(PICK_WALLPAPER_ARG, "", "")
+}
+
+fn pick_blocking(arg: &str, title: &str, initial_dir: &str) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let mut cmd = Command::new(exe);
-    cmd.arg(PICK_FOLDER_ARG)
+    cmd.arg(arg)
         .arg(title)
         .arg(initial_dir)
         .stdin(Stdio::null())
@@ -50,9 +61,9 @@ pub fn pick_folder_blocking(title: &str, initial_dir: &str) -> Option<String> {
     }
 }
 
-/// Child entry point for `Vigil.exe --pick-folder <title> <initial_dir>`.
-pub fn run_picker_child(title: &str, initial_dir: &str) {
-    if let Some(path) = show_folder_dialog(title, initial_dir) {
+/// Child entry point for either picker. Cancellation writes nothing.
+pub fn run_picker_child(title: &str, initial_dir: &str, wallpaper: bool) {
+    if let Some(path) = show_dialog(title, initial_dir, wallpaper) {
         let mut out = std::io::stdout();
         let _ = writeln!(out, "{path}");
         let _ = out.flush();
@@ -66,7 +77,7 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-fn show_folder_dialog(title: &str, initial_dir: &str) -> Option<String> {
+fn show_dialog(title: &str, initial_dir: &str, wallpaper: bool) -> Option<String> {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let res = (|| -> Option<String> {
         let dialog: IFileOpenDialog =
@@ -76,14 +87,22 @@ fn show_folder_dialog(title: &str, initial_dir: &str) -> Option<String> {
         let _ = unsafe { dialog.SetTitle(PCWSTR(w_title.as_ptr())) };
 
         let opts = unsafe { dialog.GetOptions() }.ok()?;
-        let _ = unsafe {
-            dialog.SetOptions(
-                opts | FOS_PICKFOLDERS
-                    | FOS_FORCEFILESYSTEM
-                    | FOS_PATHMUSTEXIST
-                    | FOS_DONTADDTORECENT,
-            )
+        let mode = if wallpaper {
+            let filter = COMDLG_FILTERSPEC {
+                pszName: w!("图片 (PNG, JPEG, WebP)"),
+                pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp"),
+            };
+            unsafe { dialog.SetFileTypes(&[filter]) }.ok()?;
+            FOS_FILEMUSTEXIST
+        } else {
+            FOS_PICKFOLDERS
         };
+        unsafe {
+            dialog.SetOptions(
+                opts | mode | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT,
+            )
+        }
+        .ok()?;
 
         let trimmed = initial_dir.trim();
         if !trimmed.is_empty() && Path::new(trimmed).exists() {

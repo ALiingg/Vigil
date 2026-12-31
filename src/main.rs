@@ -18,6 +18,7 @@ mod studio;
 mod ui;
 mod updater;
 mod uploader;
+mod wallpaper;
 mod watcher;
 
 use std::process::{Child, Command};
@@ -548,11 +549,15 @@ fn main() {
         mcp::run_stdio_server();
         return;
     }
-    // Run isolated native folder picker WITHOUT signature policy so Windows Shell extensions work cleanly.
+    // Keep Windows shell dialogs isolated from the recorder and UI.
+    if args.get(1).is_some_and(|a| a == picker::PICK_WALLPAPER_ARG) {
+        picker::run_picker_child("选择自定义背景", "", true);
+        return;
+    }
     if args.len() >= 2 && args[1] == picker::PICK_FOLDER_ARG {
         let title = args.get(2).map(|s| s.as_str()).unwrap_or("选择文件夹");
         let initial = args.get(3).map(|s| s.as_str()).unwrap_or("");
-        picker::run_picker_child(title, initial);
+        picker::run_picker_child(title, initial, false);
         return;
     }
 

@@ -422,6 +422,8 @@ pub struct ClipLiteApp {
     settings_save_badge: Option<(SharedString, bool, u64)>,
     settings_save_gen: u64,
     studio:crate::studio::Options,
+    custom_wallpaper: Option<Arc<RenderImage>>,
+    wallpaper_busy: bool,
     studio_busy:bool,
     mark_selected:Option<usize>,mark_hovered:Option<usize>,mark_confirm:Option<usize>,hover_serial:u64,
     hover_on_popup: bool,
@@ -977,6 +979,8 @@ impl ClipLiteApp {
             settings_save_badge: None,
             settings_save_gen: 0,
             studio:crate::studio::Options::read(),studio_busy:false,
+            custom_wallpaper: None,
+            wallpaper_busy: false,
             mark_selected:None,mark_hovered:None,mark_confirm:None,hover_serial:0,
             hover_on_popup: false,
             bulk_mode:false, bulk_confirm:Vec::new(), bulk_selected:Default::default(),
@@ -1095,6 +1099,9 @@ impl ClipLiteApp {
             app.check_for_updates(false, window, cx);
         }
 
+        if app.studio.scene == crate::wallpaper::CUSTOM {
+            app.load_wallpaper(false, window, cx);
+        }
         app.start_poller(window, cx);
         app.ensure_thumbnails_loaded(window, cx);
         if app.cloud_backend_ready() {
@@ -9049,6 +9056,61 @@ impl ClipLiteApp {
             )
     }
 
+    // App chrome only: never draw these links over a recording or exported video.
+    fn developer_credits(&self, p: &Palette, about: bool, cx: &mut Context<Self>) -> Div {
+        const CREDITS: [(&str, &str, &str); 2] = [
+            ("总开发", "ALing-v-", "https://space.bilibili.com/400521082"),
+            ("产品设计与测试", "Tudan土旦", "https://space.bilibili.com/3369959"),
+        ];
+        let mut credits = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(if about { 12. } else { 11. }))
+            .text_color(p.text_muted)
+            .when(about, |d| d.flex_wrap())
+            .child(
+                div()
+                    .rounded(px(4.))
+                    .px_1p5()
+                    .py(px(1.))
+                    .bg(p.accent_soft)
+                    .text_color(p.accent)
+                    .font_semibold()
+                    .child("B站"),
+            );
+        let accent = p.accent;
+        for (index, (role, name, url)) in CREDITS.into_iter().enumerate() {
+            let id = if about { "about-credit" } else { "footer-credit" };
+            credits = credits.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(role)
+                    .child(
+                        div()
+                            .id((id, index))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .font_medium()
+                            .text_color(p.text_secondary)
+                            .hover(move |d| d.text_color(accent))
+                            .child(name)
+                            .child(Icon::new(IconName::ExternalLink).size(px(11.)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(error) = updater::open_url_in_browser(url) {
+                                    this.show_toast(error, true, cx);
+                                }
+                            })),
+                    ),
+            );
+        }
+        credits
+    }
+
     fn render_settings(
         &self,
         p: &Palette,
@@ -11241,6 +11303,7 @@ impl ClipLiteApp {
                                                         .child(self.update_status_text.clone()),
                                                 ),
                                         )
+                                        .child(self.developer_credits(p, true, cx))
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -11720,7 +11783,7 @@ impl Render for ClipLiteApp {
             .flex_col()
             .bg(if is_fs { rgb(0x000000) } else { p.app_bg })
             .text_color(p.text_primary)
-            .when(!is_fs && self.studio.scene>0,|d|d.when_some(sector_image(self.studio.scene),|d,bg|d
+            .when(!is_fs && self.studio.scene>0,|d|d.when_some(self.studio_background(),|d,bg|d
                 .child(img(bg).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
                 .child(div().absolute().inset_0().bg(if is_dark{rgba(0x030c10aa)}else{rgba(0xffffffad)}))))
             .when_some(fs_clip, |el, clip| {
@@ -12266,6 +12329,8 @@ impl Render for ClipLiteApp {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .min_w_0()
+                            .overflow_hidden()
                             .child(concat!("v", env!("CARGO_PKG_VERSION")))
                             .when_some(self.update_available.clone(), |el, rel| {
                                 el.child(
@@ -12307,13 +12372,18 @@ impl Render for ClipLiteApp {
                                 self.snap.storage.file_count,
                                 storage::format_bytes(self.snap.storage.total_bytes)
                             ))
-                            .child(self.notice.clone()),
+                            .child(div().min_w_0().truncate().child(self.notice.clone())),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_3()
+                            .when(
+                                !(self.tab == NavTab::Settings && self.settings_section == SettingsSection::About),
+                                |d| d.child(self.developer_credits(&p, false, cx).pr_3().border_r_1().border_color(p.border)),
+                            )
                             .child(
                                 div()
                                     .id("footer-rec-status")

@@ -11,7 +11,7 @@ use std::{
 };
 
 pub const MODES: [&str; 4] = ["关闭", "仅击杀", "击杀 + 阵亡", "击杀 + 击倒 + 阵亡"];
-pub const SCENES: [&str; 3] = ["纯色", "彩六 · 雪夜木屋", "塔科夫 · 工业区"];
+pub const SCENES: [&str; 4] = ["纯色", "彩六 · 雪夜木屋", "塔科夫 · 工业区", "自定义"];
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Options {
     pub mode: usize,
@@ -27,7 +27,7 @@ impl Options {
             .and_then(|v| serde_json::from_slice(&v).ok())
             .unwrap_or(Self { mode: 0, scene: 1 });
         x.mode = x.mode.min(3);
-        x.scene = x.scene.min(2);
+        if x.scene >= SCENES.len() { x.scene = 0; }
         x
     }
     pub fn save(&self) -> std::io::Result<()> {

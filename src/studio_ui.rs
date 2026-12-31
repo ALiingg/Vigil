@@ -24,6 +24,76 @@ fn sector_image(index: usize) -> Option<Arc<RenderImage>> {
 }
 
 impl ClipLiteApp {
+    fn studio_background(&self) -> Option<Arc<RenderImage>> {
+        if self.studio.scene == crate::wallpaper::CUSTOM {
+            self.custom_wallpaper.clone()
+        } else {
+            sector_image(self.studio.scene)
+        }
+    }
+
+    fn set_studio_scene(&mut self, scene: usize, cx: &mut Context<Self>) {
+        if self.studio.scene != scene {
+            let mut next = self.studio;
+            next.scene = scene;
+            if next.save().is_err() {
+                self.show_toast("背景设置未保存，重启后将恢复", true, cx);
+            }
+            self.studio = next;
+        }
+        cx.notify();
+    }
+
+    fn load_wallpaper(&mut self, choose: bool, win: &mut Window, cx: &mut Context<Self>) {
+        if self.wallpaper_busy {
+            return;
+        }
+        self.wallpaper_busy = true;
+        cx.notify();
+        cx.spawn_in(win, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let cache = crate::wallpaper::cache_path();
+                    let decoded = if choose {
+                        let selected = picker::pick_wallpaper_blocking()?;
+                        crate::wallpaper::load(std::path::Path::new(&selected), Some(&cache))
+                    } else {
+                        crate::wallpaper::load(&cache, None)
+                    };
+                    Some(decoded.map(|mut pixels| {
+                        // GPUI expects BGRA; keep the on-disk PNG in RGBA.
+                        for pixel in pixels.pixels_mut() {
+                            pixel.0.swap(0, 2);
+                        }
+                        pixels
+                    }))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, win, cx| {
+                this.wallpaper_busy = false;
+                match result {
+                    Some(Ok(pixels)) => {
+                        let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+                        if let Some(old) = this.custom_wallpaper.replace(image) {
+                            let _ = win.drop_image(old);
+                        }
+                        this.set_studio_scene(crate::wallpaper::CUSTOM, cx);
+                    }
+                    Some(Err(err)) => {
+                        if !choose {
+                            this.set_studio_scene(0, cx);
+                        }
+                        this.show_toast(err, true, cx);
+                    }
+                    None => {} // Canceled: leave current selection intact.
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn studio_bar(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let opt = self.studio;
         let path = self.inspected_clip_path.clone().or_else(|| {
@@ -142,21 +212,41 @@ impl ClipLiteApp {
                 );
             }
         }
-        bar = bar.child(div().flex_1()).child(
-            Button::new("studio-theme")
-                .small()
-                .label(format!("背景：{}  ›", crate::studio::SCENES[opt.scene]))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let mut next = this.studio;
-                    next.scene = (next.scene + 1) % 3;
-                    if next.save().is_ok() {
-                        this.studio = next;
-                        cx.notify()
+        bar = bar
+            .child(div().flex_1())
+            .child(
+                Button::new("studio-theme")
+                    .small()
+                    .label(format!("背景：{}  ›", crate::studio::SCENES[opt.scene]))
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        if this.wallpaper_busy {
+                            return;
+                        }
+                        let mut scene = (this.studio.scene + 1) % crate::studio::SCENES.len();
+                        if scene == crate::wallpaper::CUSTOM && this.custom_wallpaper.is_none() {
+                            if crate::wallpaper::cache_path().is_file() {
+                                this.load_wallpaper(false, win, cx);
+                                return;
+                            }
+                            scene = 0;
+                        }
+                        this.set_studio_scene(scene, cx);
+                    })),
+            )
+            .child(
+                Button::new("studio-custom-background")
+                    .small()
+                    .label(if self.wallpaper_busy {
+                        "正在选择或加载…"
+                    } else if opt.scene == crate::wallpaper::CUSTOM {
+                        "更换图片…"
                     } else {
-                        this.show_toast("背景保存失败", true, cx)
-                    }
-                })),
-        );
+                        "自定义背景…"
+                    })
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        this.load_wallpaper(true, win, cx);
+                    })),
+            );
         bar.into_any_element()
     }
     fn mark_hover(&mut self, id: usize, popup: bool, active: bool, cx: &mut Context<Self>) {
@@ -308,7 +398,9 @@ impl ClipLiteApp {
             .flex_col()
             .gap_1()
             .p_1()
-            .on_hover(cx.listener(move |this, over: &bool, _, cx| this.mark_hover(ci, true, *over, cx)))
+            .on_hover(
+                cx.listener(move |this, over: &bool, _, cx| this.mark_hover(ci, true, *over, cx)),
+            )
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
