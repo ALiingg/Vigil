@@ -1546,13 +1546,14 @@ impl ClipLiteApp {
             String::new()
         };
 
-        // Release decoded covers once they leave the working set.
-        let keep: std::collections::HashSet<_> = self.recordings.iter().take(24)
+        // Evict deleted recordings, not older entries still present in the gallery.
+        let keep: std::collections::HashSet<_> = self.recordings.iter()
             .map(|item| item.path.as_str()).collect();
+        self.marks_badge_cache.retain(|path, _| keep.contains(path.as_str()));
         self.thumb_cache.retain(|path, _| keep.contains(path.as_str()));
         self.thumb_attempted_meta.retain(|path, _| keep.contains(path.as_str()));
-        let mut todo: Vec<String> = Vec::new();
-        for item in self.recordings.iter().take(24) {
+        let mut todo = Vec::new();
+        for item in self.recordings.iter() {
             if !active_path.is_empty() && item.path.eq_ignore_ascii_case(&active_path) {
                 continue;
             }
@@ -1569,19 +1570,14 @@ impl ClipLiteApp {
                 }
             }
             let cur_meta = (item.size_bytes, item.modified_unix);
-            let needs_decode = match self.thumb_cache.get(&item.path) {
-                None => true,
-                Some(Some(_)) => false,
-                Some(None) => {
-                    !self.thumb_in_flight.contains(&item.path)
-                        && self.thumb_attempted_meta.get(&item.path).copied() != Some(cur_meta)
-                }
-            };
+            let needs_decode = !self.thumb_in_flight.contains(&item.path)
+                && (!self.thumb_cache.contains_key(&item.path)
+                    || self.thumb_attempted_meta.get(&item.path).copied() != Some(cur_meta));
             if needs_decode {
                 self.thumb_cache.insert(item.path.clone(), None);
                 self.thumb_attempted_meta.insert(item.path.clone(), cur_meta);
                 self.thumb_in_flight.insert(item.path.clone());
-                todo.push(item.path.clone());
+                todo.push((item.path.clone(), cur_meta));
             }
         }
 
@@ -1591,7 +1587,7 @@ impl ClipLiteApp {
 
         cx.spawn_in(window, async move |this, cx| {
             let count = todo.len();
-            for (i, path) in todo.into_iter().enumerate() {
+            for (i, (path, meta)) in todo.into_iter().enumerate() {
                 let p_bg = path.clone();
                 let decoded = cx
                     .background_executor()
@@ -1603,8 +1599,8 @@ impl ClipLiteApp {
                     .await;
                 let res = this.update_in(cx, |this, _win, cx| {
                     this.thumb_in_flight.remove(&path);
-                    if let Some(frame) = decoded {
-                        this.thumb_cache.insert(path, frame.into_render_image());
+                    if this.thumb_attempted_meta.get(&path) == Some(&meta) {
+                        this.thumb_cache.insert(path, decoded.and_then(|frame| frame.into_render_image()));
                     }
                     if i == 0 || i + 1 == count || i % 4 == 3 { cx.notify(); }
                 });
@@ -1687,8 +1683,12 @@ impl ClipLiteApp {
                 continue;
             };
 
-            let res = this.update_in(cx, |this, _window, cx| {
+            let res = this.update_in(cx, |this, window, cx| {
+                let refresh_covers = recs.is_some();
                 if this.apply_polled_snapshot(snap, state_changed, recs, procs) {
+                    if refresh_covers && !this.snap.recording {
+                        this.ensure_thumbnails_loaded(window, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -12607,3 +12607,19 @@ fn format_unix_full(ts: i64) -> String {
 
 include!("trim_theater.rs");
 include!("studio_ui.rs");
+
+#[cfg(test)]
+mod cover_tests {
+    use crate::clipper;
+    #[test]
+    #[ignore = "requires local recording fixtures"]
+    fn verify_gallery_covers() {
+        let paths = std::env::var("VIGIL_COVER_PATHS").unwrap();
+        for path in paths.split(';') {
+            let frame = clipper::decode_preview_frame(path, 2.0, 288)
+                .or_else(|_| clipper::decode_preview_frame(path, 0.0, 288)).unwrap();
+            println!("{} {}x{}", path, frame.width, frame.height);
+            assert!(frame.into_render_image().is_some());
+        }
+    }
+}
