@@ -2999,7 +2999,7 @@ fn stitch_lossless_inner(
 
         if seg_max_rel_end > 0 {
             // Keep the actual keyframe start and mux offset, in 100 ns ticks.
-            if let Some(base)=seg_base_ts { offsets.push((base,timeline_offset_hns,seg_max_rel_end)); }
+            offsets.push((seg_v_origin, timeline_offset_hns, seg_max_rel_end));
             timeline_offset_hns += seg_max_rel_end;
         }
     }

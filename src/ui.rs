@@ -5172,6 +5172,34 @@ impl ClipLiteApp {
             .collect()
     }
 
+    fn library_clip_click(
+        &mut self,
+        path: &str,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let recording = self.snap.recording && self.snap.active_file.eq_ignore_ascii_case(path);
+        if self.bulk_mode {
+            if !recording {
+                self.toggle_bulk(path, cx);
+            }
+            return;
+        }
+
+        // The second click must still target the same file, even after a library refresh.
+        if self.inspected_clip_path.as_deref() != Some(path) || self.inspected_cloud_id.is_some() {
+            self.inspected_clip_path = Some(path.to_owned());
+            self.inspected_cloud_id = None;
+            self.inspector_anim_gen = self.inspector_anim_gen.wrapping_add(1);
+            cx.notify();
+        } else if click_count == 2 && !recording {
+            if let Some(item) = self.recordings.iter().find(|r| r.path == path).cloned() {
+                self.select_clip_for_trim(item, window, cx);
+            }
+        }
+    }
+
     fn render_unified_clips_rows(
         &self,
         entries: &[LibraryEntry<'_>],
@@ -5219,17 +5247,8 @@ impl ClipLiteApp {
                         .flex()
                         .items_center()
                         .text_xs()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.bulk_mode {if !is_active_rec {this.toggle_bulk(&path_sel,cx);} return;}
-                            if this.inspected_clip_path.as_deref() != Some(path_sel.as_str())
-                                || this.inspected_cloud_id.is_some()
-                            {
-                                this.inspected_clip_path = Some(path_sel.clone());
-                                this.inspected_cloud_id = None;
-                                this.inspector_anim_gen =
-                                    this.inspector_anim_gen.wrapping_add(1);
-                                cx.notify();
-                            }
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.library_clip_click(&path_sel, event.click_count(), window, cx);
                         }))
                         .when(self.bulk_mode, |d| d.child(self.bulk_pick(rec, idx, cx)))
                         .child(
@@ -6458,19 +6477,8 @@ impl ClipLiteApp {
                                             .hover(move |s| s.border_color(hover_border))
                                             .flex()
                                             .flex_col()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.bulk_mode {if !is_active_rec {this.toggle_bulk(&path_sel,cx);} return;}
-                                                if this.inspected_clip_path.as_deref()
-                                                    != Some(path_sel.as_str())
-                                                    || this.inspected_cloud_id.is_some()
-                                                {
-                                                    this.inspected_clip_path =
-                                                        Some(path_sel.clone());
-                                                    this.inspected_cloud_id = None;
-                                                    this.inspector_anim_gen =
-                                                        this.inspector_anim_gen.wrapping_add(1);
-                                                    cx.notify();
-                                                }
+                                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                                this.library_clip_click(&path_sel, event.click_count(), window, cx);
                                             }))
                         .when(self.bulk_mode, |d| d.child(self.bulk_pick(item, idx, cx)))
                                             // 16:9 Cover Image + Overlay Badges
