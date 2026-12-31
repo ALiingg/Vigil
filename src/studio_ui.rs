@@ -159,13 +159,16 @@ impl ClipLiteApp {
         );
         bar.into_any_element()
     }
-    fn mark_hover(&mut self, id: usize, active: bool, cx: &mut Context<Self>) {
-        if !active && self.mark_hovered != Some(id) {
+    fn mark_hover(&mut self, id: usize, popup: bool, active: bool, cx: &mut Context<Self>) {
+        // GPUI may deliver destination enter before source leave. Only the
+        // surface that currently owns the hover may start the close timer.
+        if !active && (self.mark_hovered != Some(id) || self.hover_on_popup != popup) {
             return;
         }
         self.hover_serial = self.hover_serial.wrapping_add(1);
         let serial = self.hover_serial;
         if active {
+            self.hover_on_popup = popup;
             if self.mark_hovered != Some(id) {
                 self.mark_hovered = Some(id);
                 cx.notify();
@@ -225,8 +228,8 @@ impl ClipLiteApp {
     fn mark_popup(&self, c: &MarkerCluster, ci: usize, cx: &mut Context<Self>) -> AnyElement {
         let n = c.members.len();
         let mut rows = div()
-            .id("studio-mark-scroll")
-            .max_h(px(188.))
+            .id(("studio-mark-scroll", ci))
+            .max_h(px(128.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -245,8 +248,8 @@ impl ClipLiteApp {
                     .id(("studio-shot", i))
                     .flex_shrink_0()
                     .rounded_md()
-                    .px_2()
-                    .py_1()
+                    .px_1p5()
+                    .py(px(2.))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -275,18 +278,18 @@ impl ClipLiteApp {
             );
         }
         div()
-            .id("studio-floating-marks")
+            .id(("studio-floating-marks", ci))
             .absolute()
-            .bottom(px(25.))
+            .bottom(px(28.))
             .left(relative(c.frac))
             .ml(px(if c.frac < 0.25 {
-                -10.
+                -14.
             } else if c.frac > 0.75 {
-                -285.
+                -194.
             } else {
-                -148.
+                -104.
             }))
-            .w(px(296.))
+            .w(px(208.))
             .rounded_lg()
             .border_1()
             .border_color(rgb(0x39796c))
@@ -297,15 +300,14 @@ impl ClipLiteApp {
             .flex()
             .flex_col()
             .gap_1()
-            .p_2()
-            .on_hover(cx.listener(move |this, over: &bool, _, cx| this.mark_hover(ci, *over, cx)))
+            .p_1()
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| this.mark_hover(ci, true, *over, cx)))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .px_1()
-                    .py_1()
                     .font_semibold()
-                    .child(format!("镜头选择   /   {n} 个标记")),
+                    .child(format!("选择镜头 · {n}")),
             )
             .child(rows)
             .into_any_element()

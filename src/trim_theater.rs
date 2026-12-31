@@ -1935,13 +1935,11 @@ impl ClipLiteApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.preview_playing = false;
-        if let Some(ref player) = self.preview_player {
-            player.set_playing(false);
-        }
+        // A bookmark is a seek, not a play/pause action. Discard any previous
+        // range-preview stop point, but leave the player and UI in sync.
+        self.play_until_sec = None;
         let pre = if is_positive { 12.0 } else { 10.0 };
         let post = if is_positive { 5.0 } else { 3.0 };
-        let seek_t = (ts - 3.0).max(0.0);
         let ns = (ts - pre).max(0.0);
         let ne = (ts + post).min(dur);
         if self.timeline_view_end - self.timeline_view_start < dur - 1.0
@@ -1949,7 +1947,7 @@ impl ClipLiteApp {
         {
             self.apply_timeline_zoom((ns - 12.0).max(0.0), (ne + 12.0).min(dur), window, cx);
         }
-        self.seek_preview(seek_t, window, cx);
+        self.seek_preview(ts, window, cx);
         self.set_trim_range(ns, ne, window, cx);
     }
 
@@ -2009,7 +2007,7 @@ impl ClipLiteApp {
                         div()
                             .id((id_prefix, ci))
                             .when(selected,|d|d.bg(rgba(0x11bd8966)))
-                            .when(count>1,|d|d.on_hover(cx.listener(move|this,b:&bool,_,cx|this.mark_hover(ci,*b,cx))))
+                            .when(count>1,|d|d.on_hover(cx.listener(move|this,b:&bool,_,cx|this.mark_hover(ci, false, *b, cx))))
                             .cursor_pointer()
                             .absolute()
                             .top_0()
