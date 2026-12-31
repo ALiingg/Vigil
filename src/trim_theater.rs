@@ -1931,13 +1931,14 @@ impl ClipLiteApp {
         &mut self,
         ts: f64,
         is_positive: bool,
-        dur: f64,
+        preview_start: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A bookmark is a seek, not a play/pause action. Discard any previous
         // range-preview stop point, but leave the player and UI in sync.
         self.play_until_sec = None;
+        let dur = self.selected_duration;
         let pre = if is_positive { 12.0 } else { 10.0 };
         let post = if is_positive { 5.0 } else { 3.0 };
         let ns = (ts - pre).max(0.0);
@@ -1947,7 +1948,7 @@ impl ClipLiteApp {
         {
             self.apply_timeline_zoom((ns - 12.0).max(0.0), (ne + 12.0).min(dur), window, cx);
         }
-        self.seek_preview(ts, window, cx);
+        self.seek_preview(preview_start, window, cx);
         self.set_trim_range(ns, ne, window, cx);
     }
 

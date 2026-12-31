@@ -190,10 +190,17 @@ impl ClipLiteApp {
     }
     fn pick_mark(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = self.clip_marks.get(i) {
-            let (s, pos) = (m.video_sec, m.kind != "death");
+            // Show the lead-in to a kill without moving its mark or trim range.
+            const KILL_LEAD_IN_SEC: f64 = 3.0;
+            let ts = m.video_sec;
+            let preview_start = if m.kind == "kill" {
+                (ts - KILL_LEAD_IN_SEC).max(0.0)
+            } else {
+                ts
+            };
             self.mark_selected = Some(i);
             self.mark_confirm = None;
-            self.jump_to_highlight(s, pos, self.selected_duration, window, cx);
+            self.jump_to_highlight(ts, m.kind != "death", preview_start, window, cx);
             cx.notify();
         }
     }
