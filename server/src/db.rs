@@ -32,12 +32,28 @@ pub struct ApiTokenInfo {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: i64,
+    pub user_id: i64,
+    pub owner_name: String,
+    pub parent_id: Option<i64>,
+    pub name: String,
+    pub created_unix: i64,
+    #[serde(default)]
+    pub item_count: i64,
+    #[serde(default)]
+    pub total_bytes: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShareItem {
     pub id: String,
     #[serde(default)]
     pub share_code: String,
     pub user_id: i64,
     pub owner_name: String,
+    #[serde(default)]
+    pub folder_id: Option<i64>,
     pub title: String,
     pub filename: String,
     pub ext: String,
@@ -141,6 +157,24 @@ impl Database {
         let _ = conn.execute("ALTER TABLE items ADD COLUMN share_code TEXT", []);
         let _ = conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_items_share_code ON items(share_code)",
+            [],
+        );
+
+        // Hot-migrate folders table & nullable `items.folder_id` for Synology-style file management.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS folders (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 parent_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+                 name TEXT NOT NULL,
+                 created_unix INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_folders_user_parent ON folders(user_id, parent_id);",
+        )
+        .map_err(|e| format!("初始化文件夹表失败: {e}"))?;
+        let _ = conn.execute("ALTER TABLE items ADD COLUMN folder_id INTEGER", []);
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_folder ON items(user_id, folder_id, created_unix DESC)",
             [],
         );
 
@@ -685,14 +719,15 @@ impl Database {
             Some(item.share_code.as_str())
         };
         conn.execute(
-            "INSERT INTO items(id, share_code, user_id, title, filename, ext, mime, kind, safe_inline,
+            "INSERT INTO items(id, share_code, user_id, folder_id, title, filename, ext, mime, kind, safe_inline,
                                size_bytes, created_unix, expires_unix, password_hash,
                                burn_after_read, is_favorite, views)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 item.id,
                 code_opt,
                 item.user_id,
+                item.folder_id,
                 item.title,
                 item.filename,
                 item.ext,
@@ -715,7 +750,7 @@ impl Database {
     pub fn get_item(&self, id: &str) -> Option<ShareItem> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT i.id, COALESCE(i.share_code, ''), i.user_id, COALESCE(u.username, ''), i.title, i.filename, i.ext, i.mime,
+            "SELECT i.id, COALESCE(i.share_code, ''), i.user_id, COALESCE(u.username, ''), i.folder_id, i.title, i.filename, i.ext, i.mime,
                     i.kind, i.safe_inline, i.size_bytes, i.created_unix, i.expires_unix,
                     i.password_hash, i.burn_after_read, i.is_favorite, i.views
              FROM items i LEFT JOIN users u ON i.user_id = u.id
@@ -730,7 +765,7 @@ impl Database {
     pub fn get_item_by_code(&self, code: &str) -> Option<ShareItem> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT i.id, COALESCE(i.share_code, ''), i.user_id, COALESCE(u.username, ''), i.title, i.filename, i.ext, i.mime,
+            "SELECT i.id, COALESCE(i.share_code, ''), i.user_id, COALESCE(u.username, ''), i.folder_id, i.title, i.filename, i.ext, i.mime,
                     i.kind, i.safe_inline, i.size_bytes, i.created_unix, i.expires_unix,
                     i.password_hash, i.burn_after_read, i.is_favorite, i.views
              FROM items i LEFT JOIN users u ON i.user_id = u.id
@@ -743,26 +778,27 @@ impl Database {
     }
 
     fn map_item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ShareItem> {
-        let pw_hash: Option<String> = r.get(13)?;
+        let pw_hash: Option<String> = r.get(14)?;
         Ok(ShareItem {
             id: r.get(0)?,
             share_code: r.get(1)?,
             user_id: r.get(2)?,
             owner_name: r.get(3)?,
-            title: r.get(4)?,
-            filename: r.get(5)?,
-            ext: r.get(6)?,
-            mime: r.get(7)?,
-            kind: r.get(8)?,
-            safe_inline: r.get::<_, i64>(9)? != 0,
-            size_bytes: r.get(10)?,
-            created_unix: r.get(11)?,
-            expires_unix: r.get(12)?,
+            folder_id: r.get(4)?,
+            title: r.get(5)?,
+            filename: r.get(6)?,
+            ext: r.get(7)?,
+            mime: r.get(8)?,
+            kind: r.get(9)?,
+            safe_inline: r.get::<_, i64>(10)? != 0,
+            size_bytes: r.get(11)?,
+            created_unix: r.get(12)?,
+            expires_unix: r.get(13)?,
             has_password: pw_hash.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
             password_hash: pw_hash,
-            burn_after_read: r.get::<_, i64>(14)? != 0,
-            is_favorite: r.get::<_, i64>(15)? != 0,
-            views: r.get(16)?,
+            burn_after_read: r.get::<_, i64>(15)? != 0,
+            is_favorite: r.get::<_, i64>(16)? != 0,
+            views: r.get(17)?,
         })
     }
 
@@ -771,17 +807,17 @@ impl Database {
             return Vec::new();
         };
         let sql = if all_for_admin {
-            "SELECT i.id, COALESCE(i.share_code, ''), i.user_id, COALESCE(u.username, ''), i.title, i.filename, i.ext, i.mime,
+            "SELECT i.id, COALESCE(i.share_code, ''), i.user_id, COALESCE(u.username, ''), i.folder_id, i.title, i.filename, i.ext, i.mime,
                     i.kind, i.safe_inline, i.size_bytes, i.created_unix, i.expires_unix,
                     i.password_hash, i.burn_after_read, i.is_favorite, i.views
              FROM items i LEFT JOIN users u ON i.user_id = u.id
-             ORDER BY i.created_unix DESC LIMIT 500"
+             ORDER BY i.created_unix DESC LIMIT 2000"
         } else {
-            "SELECT i.id, COALESCE(i.share_code, ''), i.user_id, COALESCE(u.username, ''), i.title, i.filename, i.ext, i.mime,
+            "SELECT i.id, COALESCE(i.share_code, ''), i.user_id, COALESCE(u.username, ''), i.folder_id, i.title, i.filename, i.ext, i.mime,
                     i.kind, i.safe_inline, i.size_bytes, i.created_unix, i.expires_unix,
                     i.password_hash, i.burn_after_read, i.is_favorite, i.views
              FROM items i LEFT JOIN users u ON i.user_id = u.id
-             WHERE i.user_id = ?1 ORDER BY i.created_unix DESC LIMIT 500"
+             WHERE i.user_id = ?1 ORDER BY i.created_unix DESC LIMIT 2000"
         };
         let Ok(mut stmt) = conn.prepare(sql) else {
             return Vec::new();
@@ -831,6 +867,429 @@ impl Database {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute("DELETE FROM items WHERE id = ?1", params![id]);
         }
+    }
+
+    pub fn folder_belongs_to(&self, folder_id: i64, user_id: i64, is_admin: bool) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let owner: Option<i64> = conn
+            .query_row(
+                "SELECT user_id FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        match owner {
+            Some(uid) => is_admin || uid == user_id,
+            None => false,
+        }
+    }
+
+    pub fn list_folders_for_user(&self, user_id: i64, all_for_admin: bool) -> Vec<Folder> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let sql = if all_for_admin {
+            "SELECT f.id, f.user_id, COALESCE(u.username, ''), f.parent_id, f.name, f.created_unix,
+                    (SELECT COUNT(*) FROM items i WHERE i.folder_id = f.id),
+                    (SELECT COALESCE(SUM(i.size_bytes), 0) FROM items i WHERE i.folder_id = f.id)
+             FROM folders f LEFT JOIN users u ON f.user_id = u.id
+             ORDER BY f.name COLLATE NOCASE ASC"
+        } else {
+            "SELECT f.id, f.user_id, COALESCE(u.username, ''), f.parent_id, f.name, f.created_unix,
+                    (SELECT COUNT(*) FROM items i WHERE i.folder_id = f.id),
+                    (SELECT COALESCE(SUM(i.size_bytes), 0) FROM items i WHERE i.folder_id = f.id)
+             FROM folders f LEFT JOIN users u ON f.user_id = u.id
+             WHERE f.user_id = ?1
+             ORDER BY f.name COLLATE NOCASE ASC"
+        };
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return Vec::new();
+        };
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(Folder {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                owner_name: r.get(2)?,
+                parent_id: r.get(3)?,
+                name: r.get(4)?,
+                created_unix: r.get(5)?,
+                item_count: r.get(6)?,
+                total_bytes: r.get(7)?,
+            })
+        };
+        let mapped = if all_for_admin {
+            stmt.query_map([], map_row)
+        } else {
+            stmt.query_map(params![user_id], map_row)
+        };
+        mapped
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn create_folder(
+        &self,
+        user_id: i64,
+        owner_name: &str,
+        parent_id: Option<i64>,
+        raw_name: &str,
+    ) -> Result<Folder, String> {
+        let name = raw_name.trim().replace(['/', '\\'], "_");
+        if name.is_empty() || name.len() > 80 {
+            return Err("文件夹名称需为 1–80 个字符".into());
+        }
+        let conn = self.conn.lock().map_err(|_| "db lock".to_string())?;
+        if let Some(pid) = parent_id {
+            let p_owner: Option<i64> = conn
+                .query_row("SELECT user_id FROM folders WHERE id = ?1", params![pid], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if p_owner != Some(user_id) {
+                return Err("父文件夹不存在或无权限".into());
+            }
+        }
+        let now = now_unix();
+        conn.execute(
+            "INSERT INTO folders(user_id, parent_id, name, created_unix) VALUES (?1, ?2, ?3, ?4)",
+            params![user_id, parent_id, name, now],
+        )
+        .map_err(|e| format!("创建文件夹失败: {e}"))?;
+        let id = conn.last_insert_rowid();
+        Ok(Folder {
+            id,
+            user_id,
+            owner_name: owner_name.to_string(),
+            parent_id,
+            name,
+            created_unix: now,
+            item_count: 0,
+            total_bytes: 0,
+        })
+    }
+
+    pub fn update_folder(
+        &self,
+        folder_id: i64,
+        user_id: i64,
+        is_admin: bool,
+        new_name: Option<&str>,
+        new_parent: Option<Option<i64>>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "db lock".to_string())?;
+        let owner: Option<i64> = conn
+            .query_row(
+                "SELECT user_id FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(owner_id) = owner else {
+            return Err("文件夹不存在".into());
+        };
+        if !is_admin && owner_id != user_id {
+            return Err("无权修改该文件夹".into());
+        }
+        if let Some(raw) = new_name {
+            let name = raw.trim().replace(['/', '\\'], "_");
+            if name.is_empty() || name.len() > 80 {
+                return Err("文件夹名称需为 1–80 个字符".into());
+            }
+            conn.execute(
+                "UPDATE folders SET name = ?1 WHERE id = ?2",
+                params![name, folder_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(pid_opt) = new_parent {
+            if let Some(pid) = pid_opt {
+                if pid == folder_id {
+                    return Err("不能将文件夹移动到自身".into());
+                }
+                // Cycle check
+                let mut cur = Some(pid);
+                let mut hops = 0;
+                while let Some(cid) = cur {
+                    if cid == folder_id {
+                        return Err("不能将文件夹移动到其子文件夹内".into());
+                    }
+                    hops += 1;
+                    if hops > 32 {
+                        break;
+                    }
+                    cur = conn
+                        .query_row(
+                            "SELECT parent_id FROM folders WHERE id = ?1",
+                            params![cid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten();
+                }
+            }
+            conn.execute(
+                "UPDATE folders SET parent_id = ?1 WHERE id = ?2",
+                params![pid_opt, folder_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Safely delete a folder: moves contained items and subfolders to `parent_id` (root if None) so no files are lost.
+    pub fn delete_folder(&self, folder_id: i64, user_id: i64, is_admin: bool) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "db lock".to_string())?;
+        let row: Option<(i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT user_id, parent_id FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((owner_id, parent_id)) = row else {
+            return Err("文件夹不存在".into());
+        };
+        if !is_admin && owner_id != user_id {
+            return Err("无权删除该文件夹".into());
+        }
+        conn.execute(
+            "UPDATE items SET folder_id = ?1 WHERE folder_id = ?2",
+            params![parent_id, folder_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE folders SET parent_id = ?1 WHERE parent_id = ?2",
+            params![parent_id, folder_id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_item(
+        &self,
+        id: &str,
+        user_id: i64,
+        is_admin: bool,
+        new_title: Option<&str>,
+        new_folder_id: Option<Option<i64>>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "db lock".to_string())?;
+        let owner: Option<i64> = conn
+            .query_row("SELECT user_id FROM items WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(owner_id) = owner else {
+            return Err("文件不存在".into());
+        };
+        if !is_admin && owner_id != user_id {
+            return Err("无权修改他人文件".into());
+        }
+        if let Some(raw) = new_title {
+            let t = raw.trim();
+            if t.is_empty() || t.len() > 160 {
+                return Err("文件名需为 1–160 个字符".into());
+            }
+            conn.execute(
+                "UPDATE items SET title = ?1, filename = ?1 WHERE id = ?2",
+                params![t, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(fid_opt) = new_folder_id {
+            if let Some(fid) = fid_opt {
+                let f_owner: Option<i64> = conn
+                    .query_row(
+                        "SELECT user_id FROM folders WHERE id = ?1",
+                        params![fid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if f_owner.is_none() || (!is_admin && f_owner != Some(user_id)) {
+                    return Err("目标文件夹不存在或无权限".into());
+                }
+            }
+            conn.execute(
+                "UPDATE items SET folder_id = ?1 WHERE id = ?2",
+                params![fid_opt, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn batch_move_items(
+        &self,
+        ids: &[String],
+        user_id: i64,
+        is_admin: bool,
+        folder_id: Option<i64>,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "db lock".to_string())?;
+        if let Some(fid) = folder_id {
+            let f_owner: Option<i64> = conn
+                .query_row(
+                    "SELECT user_id FROM folders WHERE id = ?1",
+                    params![fid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if f_owner.is_none() || (!is_admin && f_owner != Some(user_id)) {
+                return Err("目标文件夹不存在或无权限".into());
+            }
+        }
+        let mut count = 0usize;
+        for id in ids {
+            let n = if is_admin {
+                conn.execute(
+                    "UPDATE items SET folder_id = ?1 WHERE id = ?2",
+                    params![folder_id, id],
+                )
+            } else {
+                conn.execute(
+                    "UPDATE items SET folder_id = ?1 WHERE id = ?2 AND user_id = ?3",
+                    params![folder_id, id, user_id],
+                )
+            }
+            .unwrap_or(0);
+            count += n;
+        }
+        Ok(count)
+    }
+
+    pub fn batch_set_favorite(
+        &self,
+        ids: &[String],
+        user_id: i64,
+        is_admin: bool,
+        fav: bool,
+    ) -> usize {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        let v = if fav { 1 } else { 0 };
+        let mut count = 0usize;
+        for id in ids {
+            let n = if is_admin {
+                conn.execute("UPDATE items SET is_favorite = ?1 WHERE id = ?2", params![v, id])
+            } else {
+                conn.execute(
+                    "UPDATE items SET is_favorite = ?1 WHERE id = ?2 AND user_id = ?3",
+                    params![v, id, user_id],
+                )
+            }
+            .unwrap_or(0);
+            count += n;
+        }
+        count
+    }
+
+    /// Delete non-favorite items owned by user (or any if admin); returns `(deleted_ids, skipped_favorites)`.
+    pub fn batch_delete_items(
+        &self,
+        ids: &[String],
+        user_id: i64,
+        is_admin: bool,
+    ) -> (Vec<String>, usize) {
+        let Ok(conn) = self.conn.lock() else {
+            return (Vec::new(), 0);
+        };
+        let mut deleted = Vec::new();
+        let mut skipped_fav = 0usize;
+        for id in ids {
+            let row: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT user_id, is_favorite FROM items WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let Some((owner_id, is_fav)) = row else {
+                continue;
+            };
+            if !is_admin && owner_id != user_id {
+                continue;
+            }
+            if is_fav != 0 {
+                skipped_fav += 1;
+                continue;
+            }
+            if conn.execute("DELETE FROM items WHERE id = ?1", params![id]).is_ok() {
+                deleted.push(id.clone());
+            }
+        }
+        (deleted, skipped_fav)
+    }
+
+    /// Auto-organize root-level Vigil game recordings (`YYYYMMDD_HHMMSS_<Game>_hevc.mp4`) into per-game folders.
+    pub fn auto_organize_game_recordings(&self, user_id: i64) -> Result<(usize, usize), String> {
+        let conn = self.conn.lock().map_err(|_| "db lock".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, filename FROM items WHERE user_id = ?1 AND folder_id IS NULL AND kind = 'video'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let mut moved = 0usize;
+        let mut created_folders = 0usize;
+        let now = now_unix();
+
+        for (item_id, filename) in rows {
+            let Some(game_name) = extract_game_folder_name(&filename) else {
+                continue;
+            };
+            let existing_fid: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM folders WHERE user_id = ?1 AND parent_id IS NULL AND LOWER(name) = LOWER(?2)",
+                    params![user_id, game_name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let fid = match existing_fid {
+                Some(id) => id,
+                None => {
+                    conn.execute(
+                        "INSERT INTO folders(user_id, parent_id, name, created_unix) VALUES (?1, NULL, ?2, ?3)",
+                        params![user_id, game_name, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    created_folders += 1;
+                    conn.last_insert_rowid()
+                }
+            };
+            if conn
+                .execute(
+                    "UPDATE items SET folder_id = ?1 WHERE id = ?2",
+                    params![fid, item_id],
+                )
+                .is_ok()
+            {
+                moved += 1;
+            }
+        }
+        Ok((moved, created_folders))
     }
 
     pub fn total_storage_stats(&self) -> (i64, i64) {
@@ -927,4 +1386,22 @@ impl Database {
 
         to_delete
     }
+}
+
+fn extract_game_folder_name(filename: &str) -> Option<String> {
+    // Matches Vigil recording names like `20261222_024622_EscapeFromTarkov_hevc.mp4`
+    let stem = filename.rsplit_once('.').map(|(s, _)| s).unwrap_or(filename);
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() >= 3
+        && parts[0].len() == 8
+        && parts[0].bytes().all(|b| b.is_ascii_digit())
+        && parts[1].len() == 6
+        && parts[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        let game = parts[2].trim();
+        if !game.is_empty() && game.len() <= 48 {
+            return Some(game.to_string());
+        }
+    }
+    None
 }

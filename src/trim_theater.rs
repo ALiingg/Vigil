@@ -814,39 +814,54 @@ impl ClipLiteApp {
                                                 ))
                                             },
                                         )
-                                        // Dual-Handle Trim Range + Exact Inputs + Export CTA
+                                        // Dual-Handle Trim Range (full-width aligned with top scrub bar & waveform) + Exact Inputs + Export CTA
                                         .when(self.theater_trim_open, |studio| {
                                             studio
                                                 .child(
                                                     div()
                                                         .w_full()
                                                         .flex()
-                                                        .items_center()
-                                                        .gap_3()
+                                                        .flex_col()
+                                                        .gap_0p5()
                                                         .child(
-                                                            div()
-                                                                .w(px(48.))
-                                                                .text_size(px(11.))
-                                                                .font_semibold()
-                                                                .text_color(p.purple)
-                                                                .child(format_timecode(cur_start)),
-                                                        )
-                                                        .child(
-                                                            div().flex_1().child(
-                                                                Slider::new(&self.slider_trim_range)
-                                                                    .horizontal()
-                                                                    .w_full()
-                                                                    .bg(p.accent),
-                                                            ),
+                                                            Slider::new(&self.slider_trim_range)
+                                                                .horizontal()
+                                                                .w_full()
+                                                                .bg(p.accent),
                                                         )
                                                         .child(
                                                             div()
-                                                                .w(px(48.))
-                                                                .text_size(px(11.))
-                                                                .font_semibold()
-                                                                .text_right()
-                                                                .text_color(p.purple)
-                                                                .child(format_timecode(cur_end)),
+                                                                .w_full()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .text_size(px(10.5))
+                                                                .child(
+                                                                    div()
+                                                                        .font_semibold()
+                                                                        .text_color(p.purple)
+                                                                        .child(format!(
+                                                                            "起点 {}",
+                                                                            format_timecode(cur_start)
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(p.text_muted)
+                                                                        .child(format!(
+                                                                            "选区 {:.1}s",
+                                                                            sel_len
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .font_semibold()
+                                                                        .text_color(p.purple)
+                                                                        .child(format!(
+                                                                            "终点 {}",
+                                                                            format_timecode(cur_end)
+                                                                        )),
+                                                                ),
                                                         ),
                                                 )
                                                 .child(

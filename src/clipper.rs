@@ -28,7 +28,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
@@ -270,30 +270,166 @@ fn trim_inner(input_path: &str, output_path: &str, start_sec: f64, end_sec: f64)
     // Seek to start_sec (in 100-ns units)
     let start_hns = (start_sec * 10_000_000.0) as i64;
     let end_hns = (end_sec * 10_000_000.0) as i64;
+    let video_slot = stream_map
+        .iter()
+        .position(|&(_, _, is_v)| is_v)
+        .ok_or_else(|| "源文件不包含有效视频流".to_string())?;
+    let video_r_idx = stream_map[video_slot].0;
+
+    // Phase 1: Discover the exact preceding video keyframe timestamp (`kf_ts`).
+    // Seeking directly to `start_hns` positions video at keyframe `K <= start_hns` while
+    // positioning audio at `start_hns`, which leaves a 1–2s audio gap at the start that MF's
+    // MP4 muxer drops onto `soun` ctts (causing permanent A/V desync in players).
     let pos_prop = PROPVARIANT::from(start_hns);
     unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pos_prop) }
         .map_err(|e| format!("定位裁剪起点失败: {e}"))?;
 
+    let mut target_kf_ts: Option<i64> = None;
+    loop {
+        let mut flags = 0u32;
+        let mut ts = 0i64;
+        let mut sample_opt: Option<IMFSample> = None;
+        unsafe {
+            reader.ReadSample(
+                video_r_idx,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut ts),
+                Some(&mut sample_opt),
+            )
+        }
+        .map_err(|e| format!("探测关键帧失败: {e}"))?;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+            break;
+        }
+        if let Some(sample) = sample_opt {
+            let is_kf = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+            if is_kf {
+                target_kf_ts = Some(ts);
+                break;
+            }
+        }
+    }
+    let target_kf_ts = target_kf_ts.ok_or_else(|| "指定时间段内没有可裁剪的关键帧视频".to_string())?;
+
+    // Phase 2: Re-seek ALL streams together to `target_kf_ts` so audio starts at the exact same
+    // timestamp as the first video keyframe (zero initial A/V offset, zero bogus audio ctts).
+    let _ = unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) };
+    let kf_prop = PROPVARIANT::from(target_kf_ts.max(0));
+    unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &kf_prop) }
+        .map_err(|e| format!("对齐音画关键帧失败: {e}"))?;
+
     unsafe { writer.BeginWriting() }.map_err(|e| format!("开始写入裁剪文件失败: {e}"))?;
 
-    // Wait for the first video keyframe (CleanPoint) so the trimmed clip never opens with broken
-    // P/B frames, and align audio to that exact video keyframe origin.
-    let mut base_ts: Option<i64> = None;
-    let mut stream_done = vec![false; stream_map.len()];
-    let mut last_out_ts = vec![-1i64; stream_map.len()];
+    let n_streams = stream_map.len();
+    let mut stream_done = vec![false; n_streams];
+    let mut stream_origin: Vec<Option<i64>> = vec![None; n_streams];
+    let mut stream_last_raw_ts = vec![target_kf_ts; n_streams];
+    let mut last_out_ts = vec![-1i64; n_streams];
     let mut written_samples = 0u64;
 
+    // Prime video stream to the exact `target_kf_ts` keyframe and write it at t = 0.
+    let exact_video_origin: i64 = loop {
+        let mut flags = 0u32;
+        let mut ts = 0i64;
+        let mut sample_opt: Option<IMFSample> = None;
+        unsafe {
+            reader.ReadSample(
+                video_r_idx,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut ts),
+                Some(&mut sample_opt),
+            )
+        }
+        .map_err(|e| format!("读取视频帧失败: {e}"))?;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+            return Err("指定时间段内没有可裁剪的关键帧视频".to_string());
+        }
+        let Some(sample) = sample_opt else { continue };
+        let is_kf = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+        if !is_kf || ts < target_kf_ts - 50_000 {
+            continue;
+        }
+        let dur_hns = clamp_sample_dur(unsafe { sample.GetSampleDuration() }.unwrap_or(0), true);
+        let clean = clone_clean_sample(&sample, 0, dur_hns, true)?;
+        unsafe {
+            writer
+                .WriteSample(stream_map[video_slot].1, &clean)
+                .map_err(|e| format!("写入裁剪样本失败: {e}"))?;
+        }
+        stream_origin[video_slot] = Some(ts);
+        stream_last_raw_ts[video_slot] = ts;
+        last_out_ts[video_slot] = 0;
+        written_samples += 1;
+        break ts;
+    };
+
+    // Prime each audio stream to the first packet within half an AAC frame (~10.7ms) of
+    // `exact_video_origin`, rebasing its own origin to t = 0 so the MP4 muxer writes zero ctts.
+    for slot in 0..n_streams {
+        if slot == video_slot {
+            continue;
+        }
+        let (r_idx, w_idx, _) = stream_map[slot];
+        loop {
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample_opt: Option<IMFSample> = None;
+            unsafe {
+                reader.ReadSample(
+                    r_idx,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts),
+                    Some(&mut sample_opt),
+                )
+            }
+            .map_err(|e| format!("读取音频帧失败: {e}"))?;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+                stream_done[slot] = true;
+                break;
+            }
+            let Some(sample) = sample_opt else { continue };
+            if ts < exact_video_origin - 106_667 {
+                continue;
+            }
+            let dur_hns = clamp_sample_dur(unsafe { sample.GetSampleDuration() }.unwrap_or(0), false);
+            let clean = clone_clean_sample(&sample, 0, dur_hns, false)?;
+            unsafe {
+                writer
+                    .WriteSample(w_idx, &clean)
+                    .map_err(|e| format!("写入裁剪样本失败: {e}"))?;
+            }
+            stream_origin[slot] = Some(ts);
+            stream_last_raw_ts[slot] = ts;
+            last_out_ts[slot] = 0;
+            written_samples += 1;
+            break;
+        }
+    }
+
+    // Interleaved pull loop: always read from whichever unfinished stream has the smallest timestamp.
     loop {
-        let mut actual_stream = 0u32;
+        let Some(slot) = (0..n_streams)
+            .filter(|&i| !stream_done[i])
+            .min_by_key(|&i| stream_last_raw_ts[i])
+        else {
+            break;
+        };
+        let (r_idx, writer_stream, is_video) = stream_map[slot];
         let mut flags = 0u32;
         let mut timestamp = 0i64;
         let mut sample_opt: Option<IMFSample> = None;
 
         unsafe {
             reader.ReadSample(
-                MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                r_idx,
                 0,
-                Some(&mut actual_stream),
+                None,
                 Some(&mut flags),
                 Some(&mut timestamp),
                 Some(&mut sample_opt),
@@ -301,64 +437,21 @@ fn trim_inner(input_path: &str, output_path: &str, start_sec: f64, end_sec: f64)
         }
         .map_err(|e| format!("读取视频帧失败: {e}"))?;
 
-        let Some(map_pos) = stream_map.iter().position(|&(r, _, _)| r == actual_stream) else {
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-                break;
-            }
-            continue;
-        };
-        let (_, writer_stream, is_video) = stream_map[map_pos];
-
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-            stream_done[map_pos] = true;
-            if stream_done.iter().all(|&d| d) {
-                break;
-            }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || timestamp > end_hns {
+            stream_done[slot] = true;
             continue;
         }
         let Some(sample) = sample_opt else {
             continue;
         };
 
-        if timestamp > end_hns {
-            stream_done[map_pos] = true;
-            if stream_done.iter().all(|&d| d) {
-                break;
-            }
-            continue;
-        }
-
-        if stream_done[map_pos] {
-            continue;
-        }
-
-        let origin = match base_ts {
-            Some(o) => {
-                // Drop audio packets that precede the first video keyframe origin.
-                if !is_video && timestamp < o {
-                    continue;
-                }
-                o
-            }
-            None => {
-                if !is_video {
-                    continue;
-                }
-                let is_keyframe =
-                    unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
-                if !is_keyframe {
-                    continue;
-                }
-                base_ts = Some(timestamp);
-                timestamp
-            }
-        };
-
+        let origin = stream_origin[slot].unwrap_or(exact_video_origin);
         let mut adj_ts = (timestamp - origin).max(0);
-        if adj_ts <= last_out_ts[map_pos] {
-            adj_ts = last_out_ts[map_pos] + 1;
+        if adj_ts <= last_out_ts[slot] {
+            adj_ts = last_out_ts[slot] + 1;
         }
-        last_out_ts[map_pos] = adj_ts;
+        last_out_ts[slot] = adj_ts;
+        stream_last_raw_ts[slot] = timestamp;
         let raw_dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
         let dur_hns = clamp_sample_dur(raw_dur, is_video);
         let clean = clone_clean_sample(&sample, adj_ts, dur_hns, is_video)?;
@@ -2368,59 +2461,138 @@ fn trim_compressed_inner(
 
     unsafe { writer.BeginWriting() }.map_err(|e| format!("BeginWriting 失败: {e}"))?;
 
-    let mut base_ts: Option<i64> = None;
     let mut last_v_ts: i64 = -1;
     let mut last_a_ts: i64 = -1;
     let mut video_done = false;
-    let mut audio_done = out_a_idx.is_none();
+    let mut audio_done = out_a_idx.is_none() || enabled_a_idx.is_none();
     let mut wrote_any_video = false;
     let gain = audio_gain.clamp(0.0, 2.0);
 
+    // Prime video explicitly first so GOP pre-roll skipping never causes ANY_STREAM to
+    // consume and drop audio packets at `start_hns`.
+    let mut v_origin: i64 = start_hns;
+    let mut v_last_raw_ts: i64 = start_hns;
     loop {
-        if video_done && audio_done {
-            break;
-        }
-        let mut actual_stream = 0u32;
         let mut flags = 0u32;
         let mut ts = 0i64;
         let mut sample_opt: Option<IMFSample> = None;
         unsafe {
             reader.ReadSample(
-                MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                v_idx,
                 0,
-                Some(&mut actual_stream),
+                None,
                 Some(&mut flags),
                 Some(&mut ts),
                 Some(&mut sample_opt),
             )
         }
-        .map_err(|e| format!("压缩读取样本失败: {e}"))?;
-
-        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-            if actual_stream == v_idx {
-                video_done = true;
-            } else if Some(actual_stream) == enabled_a_idx {
-                audio_done = true;
-            } else {
-                break;
-            }
+        .map_err(|e| format!("压缩读取视频样本失败: {e}"))?;
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+            video_done = true;
+            break;
+        }
+        let Some(sample) = sample_opt else { continue };
+        if ts < start_hns {
             continue;
         }
+        v_origin = ts;
+        v_last_raw_ts = ts;
+        last_v_ts = 0;
+        let raw_dur = unsafe { sample.GetSampleDuration() }
+            .unwrap_or((10_000_000 / eff_fps.max(1)) as i64);
+        let sample_dur = clamp_sample_dur(raw_dur, true);
+        let packed = repack_rgb32_sample(
+            &sample,
+            dec_w,
+            dec_h,
+            dec_default_stride,
+            out_w,
+            out_h,
+            0,
+            sample_dur,
+        )?;
+        unsafe {
+            writer
+                .WriteSample(out_v_idx, &packed)
+                .map_err(|e| format!("写入压缩视频帧失败: {e}"))?;
+        }
+        wrote_any_video = true;
+        break;
+    }
 
-        let Some(sample) = sample_opt else {
-            continue;
-        };
+    if !wrote_any_video {
+        return Err("所选时间段内未能提取到有效视频帧，请调整起止时间".into());
+    }
 
-        if actual_stream == v_idx {
-            if video_done || ts < start_hns {
+    // Prime audio explicitly to match `v_origin` within half an AAC frame (~10.7ms), starting at t = 0.
+    let mut a_origin: i64 = v_origin;
+    let mut a_last_raw_ts: i64 = v_origin;
+    if let (Some(a_idx), Some(out_a)) = (enabled_a_idx, out_a_idx) {
+        loop {
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample_opt: Option<IMFSample> = None;
+            unsafe {
+                reader.ReadSample(
+                    a_idx,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts),
+                    Some(&mut sample_opt),
+                )
+            }
+            .map_err(|e| format!("压缩读取音频样本失败: {e}"))?;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+                audio_done = true;
+                break;
+            }
+            let Some(sample) = sample_opt else { continue };
+            if ts < v_origin - 106_667 {
                 continue;
             }
-            if ts > end_hns {
+            a_origin = ts;
+            a_last_raw_ts = ts;
+            last_a_ts = 0;
+            let raw_dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+            let dur_hns = clamp_sample_dur(raw_dur, false);
+            if let Ok(clean_audio) = clone_clean_pcm_audio_sample(&sample, 0, dur_hns, gain) {
+                unsafe {
+                    let _ = writer.WriteSample(out_a, &clean_audio);
+                }
+            }
+            break;
+        }
+    }
+
+    // Interleaved pull loop: always read from whichever unfinished stream is behind in timestamp.
+    loop {
+        if video_done && audio_done {
+            break;
+        }
+        let pull_video = !video_done && (audio_done || v_last_raw_ts <= a_last_raw_ts);
+        if pull_video {
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample_opt: Option<IMFSample> = None;
+            unsafe {
+                reader.ReadSample(
+                    v_idx,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts),
+                    Some(&mut sample_opt),
+                )
+            }
+            .map_err(|e| format!("压缩读取视频样本失败: {e}"))?;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
                 video_done = true;
                 continue;
             }
-            let base = *base_ts.get_or_insert(ts);
-            let mut shifted = (ts - base).max(0);
+            let Some(sample) = sample_opt else { continue };
+            v_last_raw_ts = ts;
+            let mut shifted = (ts - v_origin).max(0);
             if shifted <= last_v_ts {
                 shifted = last_v_ts + 1;
             }
@@ -2443,20 +2615,28 @@ fn trim_compressed_inner(
                     .WriteSample(out_v_idx, &packed)
                     .map_err(|e| format!("写入压缩视频帧失败: {e}"))?;
             }
-            wrote_any_video = true;
-        } else if Some(actual_stream) == enabled_a_idx {
-            let Some(out_a) = out_a_idx else { continue };
-            if audio_done || ts < start_hns {
-                continue;
+        } else if let (Some(a_idx), Some(out_a)) = (enabled_a_idx, out_a_idx) {
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample_opt: Option<IMFSample> = None;
+            unsafe {
+                reader.ReadSample(
+                    a_idx,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts),
+                    Some(&mut sample_opt),
+                )
             }
-            if ts > end_hns {
+            .map_err(|e| format!("压缩读取音频样本失败: {e}"))?;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
                 audio_done = true;
                 continue;
             }
-            let Some(base) = base_ts else {
-                continue;
-            };
-            let mut shifted = (ts - base).max(0);
+            let Some(sample) = sample_opt else { continue };
+            a_last_raw_ts = ts;
+            let mut shifted = (ts - a_origin).max(0);
             if shifted <= last_a_ts {
                 shifted = last_a_ts + 1;
             }
@@ -2468,11 +2648,9 @@ fn trim_compressed_inner(
                     let _ = writer.WriteSample(out_a, &clean_audio);
                 }
             }
+        } else {
+            audio_done = true;
         }
-    }
-
-    if !wrote_any_video {
-        return Err("所选时间段内未能提取到有效视频帧，请调整起止时间".into());
     }
     unsafe { writer.Finalize() }.map_err(|e| format!("封装压缩 MP4 失败: {e}"))?;
     Ok(())
@@ -2596,37 +2774,184 @@ fn stitch_lossless_inner(
     let mut last_out_ts: Vec<i64> = vec![-1; stream_map.len()];
     let mut next_audio_ts: Vec<i64> = vec![0; stream_map.len()];
     let mut total_wrote_video = 0u64;
+    let video_slot_opt = stream_map.iter().position(|&(_, _, is_v)| is_v);
 
     for &(start_sec, end_sec) in segments {
         let start_hns = (start_sec.max(0.0) * 10_000_000.0) as i64;
         let end_hns = (end_sec * 10_000_000.0) as i64;
-        let _ = unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) };
-        let pos_prop = PROPVARIANT::from(start_hns);
-        let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pos_prop) };
+        let n_streams = stream_map.len();
 
-        let mut seg_base_ts: Option<i64> = None;
+        // Phase 1: Find exact preceding video keyframe so audio and video align on the same origin.
+        let mut target_kf_ts = start_hns;
+        if let Some(v_slot) = video_slot_opt {
+            let v_r_idx = stream_map[v_slot].0;
+            let _ = unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) };
+            let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start_hns)) };
+            let mut found = None;
+            loop {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample_opt: Option<IMFSample> = None;
+                if unsafe {
+                    reader.ReadSample(
+                        v_r_idx,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut ts),
+                        Some(&mut sample_opt),
+                    )
+                }
+                .is_err()
+                {
+                    break;
+                }
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+                    break;
+                }
+                if let Some(sample) = sample_opt {
+                    let is_kf =
+                        unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+                    if is_kf {
+                        found = Some(ts);
+                        break;
+                    }
+                }
+            }
+            let Some(kf) = found else { continue };
+            target_kf_ts = kf;
+        }
+
+        // Phase 2: Re-seek all streams to `target_kf_ts`.
+        let _ = unsafe { reader.Flush(MF_SOURCE_READER_ALL_STREAMS.0 as u32) };
+        let _ = unsafe {
+            reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(target_kf_ts.max(0)))
+        };
+
         let mut seg_max_rel_end: i64 = 0;
-        let mut stream_done: Vec<bool> = vec![false; stream_map.len()];
-        let has_video = stream_map.iter().any(|(_, _, is_v)| *is_v);
+        let mut stream_done: Vec<bool> = vec![false; n_streams];
+        let mut stream_last_raw_ts: Vec<i64> = vec![target_kf_ts; n_streams];
         for (slot, &(_, _, is_v)) in stream_map.iter().enumerate() {
             if !is_v {
                 next_audio_ts[slot] = timeline_offset_hns.max(last_out_ts[slot] + 1);
             }
         }
 
-        loop {
-            if stream_done.iter().all(|&d| d) {
+        // Prime video keyframe first
+        let mut seg_v_origin = target_kf_ts;
+        if let Some(v_slot) = video_slot_opt {
+            let (v_r_idx, v_out_idx, _) = stream_map[v_slot];
+            let mut primed = false;
+            loop {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample_opt: Option<IMFSample> = None;
+                unsafe {
+                    reader.ReadSample(
+                        v_r_idx,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut ts),
+                        Some(&mut sample_opt),
+                    )
+                }
+                .map_err(|e| format!("读取拼接片段失败: {e}"))?;
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+                    stream_done[v_slot] = true;
+                    break;
+                }
+                let Some(sample) = sample_opt else { continue };
+                let is_kf =
+                    unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+                if !is_kf || ts < target_kf_ts - 50_000 {
+                    continue;
+                }
+                seg_v_origin = ts;
+                stream_last_raw_ts[v_slot] = ts;
+                let dur_hns = clamp_sample_dur(unsafe { sample.GetSampleDuration() }.unwrap_or(0), true);
+                let mut out_ts = timeline_offset_hns;
+                if out_ts <= last_out_ts[v_slot] {
+                    out_ts = last_out_ts[v_slot] + 1;
+                }
+                last_out_ts[v_slot] = out_ts;
+                seg_max_rel_end = seg_max_rel_end.max(dur_hns);
+                let clean = clone_clean_sample(&sample, out_ts, dur_hns, true)?;
+                unsafe {
+                    writer
+                        .WriteSample(v_out_idx, &clean)
+                        .map_err(|e| format!("写入拼接帧失败: {e}"))?;
+                }
+                total_wrote_video += 1;
+                primed = true;
                 break;
             }
-            let mut actual_stream = 0u32;
+            if !primed {
+                continue;
+            }
+        }
+
+        // Prime each audio stream to `seg_v_origin` (within half an AAC frame)
+        for slot in 0..n_streams {
+            if Some(slot) == video_slot_opt {
+                continue;
+            }
+            let (r_idx, out_idx, _) = stream_map[slot];
+            loop {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample_opt: Option<IMFSample> = None;
+                unsafe {
+                    reader.ReadSample(
+                        r_idx,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut ts),
+                        Some(&mut sample_opt),
+                    )
+                }
+                .map_err(|e| format!("读取拼接音频失败: {e}"))?;
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+                    stream_done[slot] = true;
+                    break;
+                }
+                let Some(sample) = sample_opt else { continue };
+                if ts < seg_v_origin - 106_667 {
+                    continue;
+                }
+                stream_last_raw_ts[slot] = ts;
+                let dur_hns = clamp_sample_dur(unsafe { sample.GetSampleDuration() }.unwrap_or(0), false);
+                let out_ts = next_audio_ts[slot];
+                next_audio_ts[slot] = out_ts + dur_hns;
+                last_out_ts[slot] = out_ts;
+                let clean = clone_clean_sample(&sample, out_ts, dur_hns, false)?;
+                unsafe {
+                    writer
+                        .WriteSample(out_idx, &clean)
+                        .map_err(|e| format!("写入拼接音频失败: {e}"))?;
+                }
+                break;
+            }
+        }
+
+        // Interleaved pull loop for the rest of this segment
+        loop {
+            let Some(slot) = (0..n_streams)
+                .filter(|&i| !stream_done[i])
+                .min_by_key(|&i| stream_last_raw_ts[i])
+            else {
+                break;
+            };
+            let (r_idx, out_idx, is_video) = stream_map[slot];
             let mut flags = 0u32;
             let mut ts = 0i64;
             let mut sample_opt: Option<IMFSample> = None;
             unsafe {
                 reader.ReadSample(
-                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                    r_idx,
                     0,
-                    Some(&mut actual_stream),
+                    None,
                     Some(&mut flags),
                     Some(&mut ts),
                     Some(&mut sample_opt),
@@ -2634,67 +2959,15 @@ fn stitch_lossless_inner(
             }
             .map_err(|e| format!("读取拼接片段失败: {e}"))?;
 
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-                if let Some(slot) = stream_map.iter().position(|(i, _, _)| *i == actual_stream) {
-                    stream_done[slot] = true;
-                } else {
-                    break;
-                }
-                continue;
-            }
-
-            let Some(sample) = sample_opt else {
-                continue;
-            };
-            let Some(slot) = stream_map.iter().position(|(i, _, _)| *i == actual_stream) else {
-                continue;
-            };
-            let (_, out_idx, is_video) = stream_map[slot];
-            if stream_done[slot] {
-                continue;
-            }
-            if ts > end_hns {
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
                 stream_done[slot] = true;
                 continue;
             }
-
-            let base = if let Some(b) = seg_base_ts {
-                b
-            } else if has_video {
-                if !is_video {
-                    continue;
-                }
-                let is_key = unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }
-                    .map(|v| v != 0)
-                    .unwrap_or(false);
-                if !is_key {
-                    continue;
-                }
-                seg_base_ts = Some(ts);
-                ts
-            } else {
-                seg_base_ts = Some(ts);
-                ts
-            };
-
-            if ts < base {
-                continue;
-            }
-            let rel_ts = ts - base;
-            // Clamp per-sample duration strictly so MP4 muxer never inherits multi-minute
-            // inter-segment gaps into the audio/video stts table!
+            let Some(sample) = sample_opt else { continue };
+            stream_last_raw_ts[slot] = ts;
+            let rel_ts = (ts - seg_v_origin).max(0);
             let raw_dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
-            let dur_hns = if is_video {
-                if raw_dur > 0 && raw_dur <= 1_000_000 {
-                    raw_dur
-                } else {
-                    166_667
-                }
-            } else if raw_dur > 0 && raw_dur <= 1_000_000 {
-                raw_dur
-            } else {
-                213_333 // 1024 / 48000s standard AAC frame
-            };
+            let dur_hns = clamp_sample_dur(raw_dur, is_video);
 
             let out_ts = if is_video {
                 let mut t = timeline_offset_hns + rel_ts;
@@ -2707,8 +2980,6 @@ fn stitch_lossless_inner(
                 }
                 t
             } else {
-                // Keep audio timestamps tightly contiguous across stitched segments so
-                // stts/mdhd duration matches the video timeline exactly (no 400s phantom gaps).
                 let t = next_audio_ts[slot];
                 next_audio_ts[slot] = t + dur_hns;
                 last_out_ts[slot] = t;
@@ -2955,55 +3226,141 @@ fn stitch_compressed_inner(
         let pos_prop = PROPVARIANT::from(start_hns);
         let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pos_prop) };
 
-        let mut seg_base_ts: Option<i64> = None;
         let mut seg_max_rel_end: i64 = 0;
         let mut video_done = false;
-        let mut audio_done = out_a_idx.is_none();
+        let mut audio_done = out_a_idx.is_none() || enabled_a_idx.is_none();
 
+        // Prime video explicitly first so GOP pre-roll skipping never drops audio at `start_hns`.
+        let mut seg_v_origin = start_hns;
+        let mut v_last_raw_ts = start_hns;
+        let mut primed_v = false;
         loop {
-            if video_done && audio_done {
-                break;
-            }
-            let mut actual_stream = 0u32;
             let mut flags = 0u32;
             let mut ts = 0i64;
             let mut sample_opt: Option<IMFSample> = None;
             unsafe {
                 reader.ReadSample(
-                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                    v_idx,
                     0,
-                    Some(&mut actual_stream),
+                    None,
                     Some(&mut flags),
                     Some(&mut ts),
                     Some(&mut sample_opt),
                 )
             }
-            .map_err(|e| format!("压缩拼接读取样本失败: {e}"))?;
-
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-                if actual_stream == v_idx {
-                    video_done = true;
-                } else if Some(actual_stream) == enabled_a_idx {
-                    audio_done = true;
-                } else {
-                    break;
-                }
+            .map_err(|e| format!("压缩拼接读取视频失败: {e}"))?;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+                video_done = true;
+                break;
+            }
+            let Some(sample) = sample_opt else { continue };
+            if ts < start_hns {
                 continue;
             }
-            let Some(sample) = sample_opt else {
-                continue;
-            };
+            seg_v_origin = ts;
+            v_last_raw_ts = ts;
+            let dur_hns = clamp_sample_dur(unsafe { sample.GetSampleDuration() }.unwrap_or(0), true);
+            let mut out_ts = timeline_offset_hns;
+            if out_ts <= last_v_ts {
+                out_ts = last_v_ts + 1;
+            }
+            last_v_ts = out_ts;
+            seg_max_rel_end = seg_max_rel_end.max(dur_hns);
+            let packed = repack_rgb32_sample(
+                &sample,
+                dec_w,
+                dec_h,
+                dec_default_stride,
+                out_w,
+                out_h,
+                out_ts,
+                dur_hns,
+            )?;
+            unsafe {
+                writer
+                    .WriteSample(out_v_idx, &packed)
+                    .map_err(|e| format!("写入压缩拼接视频帧失败: {e}"))?;
+            }
+            total_wrote_video += 1;
+            primed_v = true;
+            break;
+        }
+        if !primed_v {
+            continue;
+        }
 
-            if actual_stream == v_idx {
-                if video_done || ts < start_hns {
+        // Prime audio explicitly to match `seg_v_origin` within half an AAC frame.
+        let mut seg_a_origin = seg_v_origin;
+        let mut a_last_raw_ts = seg_v_origin;
+        if let (Some(a_idx), Some(out_a)) = (enabled_a_idx, out_a_idx) {
+            loop {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample_opt: Option<IMFSample> = None;
+                unsafe {
+                    reader.ReadSample(
+                        a_idx,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut ts),
+                        Some(&mut sample_opt),
+                    )
+                }
+                .map_err(|e| format!("压缩拼接读取音频失败: {e}"))?;
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
+                    audio_done = true;
+                    break;
+                }
+                let Some(sample) = sample_opt else { continue };
+                if ts < seg_v_origin - 106_667 {
                     continue;
                 }
-                if ts > end_hns {
+                seg_a_origin = ts;
+                a_last_raw_ts = ts;
+                let dur_hns = clamp_sample_dur(unsafe { sample.GetSampleDuration() }.unwrap_or(0), false);
+                let mut out_ts = timeline_offset_hns;
+                if out_ts <= last_a_ts {
+                    out_ts = last_a_ts + 1;
+                }
+                last_a_ts = out_ts;
+                if let Ok(clean_audio) = clone_clean_pcm_audio_sample(&sample, out_ts, dur_hns, gain) {
+                    unsafe {
+                        let _ = writer.WriteSample(out_a, &clean_audio);
+                    }
+                }
+                break;
+            }
+        }
+
+        // Interleaved pull loop for the rest of this segment
+        loop {
+            if video_done && audio_done {
+                break;
+            }
+            let pull_video = !video_done && (audio_done || v_last_raw_ts <= a_last_raw_ts);
+            if pull_video {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample_opt: Option<IMFSample> = None;
+                unsafe {
+                    reader.ReadSample(
+                        v_idx,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut ts),
+                        Some(&mut sample_opt),
+                    )
+                }
+                .map_err(|e| format!("压缩拼接读取视频失败: {e}"))?;
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
                     video_done = true;
                     continue;
                 }
-                let base = *seg_base_ts.get_or_insert(ts);
-                let rel_ts = (ts - base).max(0);
+                let Some(sample) = sample_opt else { continue };
+                v_last_raw_ts = ts;
+                let rel_ts = (ts - seg_v_origin).max(0);
                 let dur_hns = clamp_sample_dur(unsafe { sample.GetSampleDuration() }.unwrap_or(0), true);
                 let mut out_ts = timeline_offset_hns + rel_ts;
                 if out_ts <= last_v_ts {
@@ -3029,34 +3386,41 @@ fn stitch_compressed_inner(
                         .map_err(|e| format!("写入压缩拼接视频帧失败: {e}"))?;
                 }
                 total_wrote_video += 1;
-            } else if Some(actual_stream) == enabled_a_idx {
-                let Some(out_a) = out_a_idx else { continue };
-                if audio_done || ts < start_hns {
-                    continue;
+            } else if let (Some(a_idx), Some(out_a)) = (enabled_a_idx, out_a_idx) {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample_opt: Option<IMFSample> = None;
+                unsafe {
+                    reader.ReadSample(
+                        a_idx,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut ts),
+                        Some(&mut sample_opt),
+                    )
                 }
-                if ts > end_hns {
+                .map_err(|e| format!("压缩拼接读取音频失败: {e}"))?;
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 || ts > end_hns {
                     audio_done = true;
                     continue;
                 }
-                let Some(base) = seg_base_ts else {
-                    continue;
-                };
-                let rel_ts = (ts - base).max(0);
-                let raw_dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
-                let dur_hns = clamp_sample_dur(raw_dur, false);
+                let Some(sample) = sample_opt else { continue };
+                a_last_raw_ts = ts;
+                let rel_ts = (ts - seg_a_origin).max(0);
+                let dur_hns = clamp_sample_dur(unsafe { sample.GetSampleDuration() }.unwrap_or(0), false);
                 let mut out_ts = timeline_offset_hns + rel_ts;
                 if out_ts <= last_a_ts {
                     out_ts = last_a_ts + 1;
                 }
                 last_a_ts = out_ts;
-                if rel_ts + dur_hns > seg_max_rel_end {
-                    seg_max_rel_end = rel_ts + dur_hns;
-                }
                 if let Ok(clean_audio) = clone_clean_pcm_audio_sample(&sample, out_ts, dur_hns, gain) {
                     unsafe {
                         let _ = writer.WriteSample(out_a, &clean_audio);
                     }
                 }
+            } else {
+                audio_done = true;
             }
         }
 
@@ -3712,5 +4076,28 @@ mod tests {
             (sec_after_live_seek - clk_sec).abs() < 0.15,
             "A/V sync drifted too far: video={sec_after_live_seek:.3}s audio={clk_sec:.3}s"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_trim_export_av_sync() {
+        let src = std::env::var("VIGIL_TEST_MP4")
+            .unwrap_or_else(|_| r"C:\Users\29337\Videos\ClipLite\20261223_213256_EscapeFromTarkov_hevc.mp4".to_string());
+        let tmp = std::env::temp_dir();
+        let out_lossless = tmp.join("vigil_av_sync_test_lossless.mp4");
+        let out_comp = tmp.join("vigil_av_sync_test_comp.mp4");
+        let _ = std::fs::remove_file(&out_lossless);
+        let _ = std::fs::remove_file(&out_comp);
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.expect("MFStartup");
+        trim_inner(&src, &out_lossless.to_string_lossy(), 1010.2, 1063.6)
+            .expect("trim_inner lossless");
+        trim_compressed_inner(&src, &out_comp.to_string_lossy(), 1010.2, 1020.2, 10.0, 1.0)
+            .expect("trim_compressed_inner");
+        let _ = unsafe { MFShutdown() };
+        unsafe { CoUninitialize() };
+        println!("lossless={}", out_lossless.display());
+        println!("comp={}", out_comp.display());
     }
 }

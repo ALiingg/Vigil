@@ -41,6 +41,8 @@ pub struct ShareAccountInfo {
 #[derive(Debug, Deserialize)]
 struct MeResponse {
     user: MeUser,
+    #[serde(default)]
+    public_base_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,13 +247,18 @@ pub fn list_share_videos(
     }
     let agent = share_agent();
 
-    let quota_bytes = agent
+    let me_opt = agent
         .get(&format!("{base}/api/me"))
         .set("Authorization", &format!("Bearer {tok}"))
         .call()
         .ok()
-        .and_then(|r| r.into_json::<MeResponse>().ok())
-        .map(|m| m.user.quota_bytes);
+        .and_then(|r| r.into_json::<MeResponse>().ok());
+    let quota_bytes = me_opt.as_ref().map(|m| m.user.quota_bytes);
+    let share_base = me_opt
+        .and_then(|m| m.public_base_url)
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| base.clone());
 
     let resp = agent
         .get(&format!("{base}/api/items"))
@@ -285,7 +292,7 @@ pub fn list_share_videos(
             format!("{}.mp4", dto.id)
         };
         let ext = if dto.ext.is_empty() { "mp4".to_string() } else { dto.ext };
-        let share_url = format!("{base}/v/{}", dto.id);
+        let share_url = format!("{share_base}/v/{}", dto.id);
         let raw_url = format!("{base}/raw/{}.{ext}", dto.id);
         out.push(CloudVideoItem {
             id: dto.id,

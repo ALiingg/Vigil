@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -19,7 +19,7 @@ use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
-use crate::db::{ApiTokenInfo, AuditEntry, Database, ShareItem, User};
+use crate::db::{ApiTokenInfo, AuditEntry, Database, Folder, ShareItem, User};
 use crate::security::{
     LoginRateLimiter, attach_security_headers, build_cookie, classify_file, decode_percent,
     escape_html, extract_client_ip, extract_cookie, generate_share_id, hash_password, is_valid_id,
@@ -80,6 +80,7 @@ struct MeResp {
     user: Option<User>,
     max_upload_mb: u64,
     default_expire_days: u64,
+    public_base_url: String,
 }
 
 #[derive(Deserialize)]
@@ -202,7 +203,7 @@ async fn main() {
         .or_else(|_| std::env::var("VIGIL_MAX_UPLOAD_MB"))
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(1024);
+        .unwrap_or(0);
 
     let admin_user = std::env::var("VIGIL_ADMIN_USER").unwrap_or_else(|_| "admin".to_string());
     let admin_pass = std::env::var("VIGIL_ADMIN_PASS")
@@ -284,14 +285,28 @@ async fn main() {
         .route("/api/tokens", get(api_list_tokens).post(api_create_token))
         .route("/api/tokens/{id}", delete(api_revoke_token))
         // Files & Sharing (compatible with Vigil.exe desktop uploader)
-        .route("/api/upload", post(api_upload))
+        .route(
+            "/api/upload",
+            post(api_upload).layer(DefaultBodyLimit::disable()),
+        )
         .route("/api/items", get(api_list_items))
-        .route("/api/items/{id}", delete(api_delete_item))
+        .route("/api/items/batch", post(api_batch_items))
+        .route(
+            "/api/items/{id}",
+            patch(api_update_item).delete(api_delete_item),
+        )
         .route("/api/clips/{id}", delete(api_delete_item))
         .route("/api/items/{id}/favorite", post(api_toggle_favorite))
         .route(
             "/api/items/{id}/code",
             post(api_enable_share_code).delete(api_revoke_share_code),
+        )
+        // Synology-style Folders & Auto-Organize
+        .route("/api/folders", get(api_list_folders).post(api_create_folder))
+        .route("/api/folders/auto-organize", post(api_auto_organize_folders))
+        .route(
+            "/api/folders/{id}",
+            patch(api_update_folder).delete(api_delete_folder),
         )
         // Admin Panel
         .route("/api/admin/overview", get(api_admin_overview))
@@ -440,6 +455,7 @@ async fn api_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<
         user,
         max_upload_mb: state.max_upload_bytes / (1024 * 1024),
         default_expire_days: state.default_expire_days,
+        public_base_url: infer_base_url(&state, &headers),
     })
 }
 
@@ -769,6 +785,11 @@ async fn api_upload(
         .and_then(|v| v.to_str().ok())
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let folder_id = headers
+        .get("x-folder-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&fid| fid > 0 && state.db.folder_belongs_to(fid, user.id, user.role == "admin"));
 
     let created_unix = now_unix();
     let expires_unix = match headers
@@ -803,7 +824,7 @@ async fn api_upload(
     while let Some(chunk) = stream.next().await {
         let data = chunk.map_err(|e| (StatusCode::BAD_REQUEST, format!("上传流中断: {e}")))?;
         total_bytes = total_bytes.saturating_add(data.len() as u64);
-        if total_bytes > state.max_upload_bytes {
+        if state.max_upload_bytes > 0 && total_bytes > state.max_upload_bytes {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("单文件超出上限（{} MB）", state.max_upload_bytes / (1024 * 1024)),
@@ -836,6 +857,7 @@ async fn api_upload(
         share_code: String::new(),
         user_id: user.id,
         owner_name: user.username.clone(),
+        folder_id,
         title,
         filename: filename.clone(),
         ext: ext.clone(),
@@ -968,6 +990,194 @@ async fn api_delete_item(
         &format!("删除 {} ({id})", item.filename),
     );
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UpdateItemReq {
+    title: Option<String>,
+    /// Use `null` to move to root, or an integer folder ID to move into a folder; omit to leave unchanged.
+    #[serde(default)]
+    folder_id: Option<serde_json::Value>,
+}
+
+async fn api_update_item(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateItemReq>,
+) -> Result<Json<ShareItem>, (StatusCode, String)> {
+    let user = authenticate(&state, &headers)?;
+    if !is_valid_id(&id) {
+        return Err((StatusCode::BAD_REQUEST, "无效 ID".into()));
+    }
+    let folder_change = match req.folder_id {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::Number(n)) => Some(n.as_i64()),
+        _ => return Err((StatusCode::BAD_REQUEST, "无效的文件夹 ID".into())),
+    };
+    state
+        .db
+        .update_item(
+            &id,
+            user.id,
+            user.role == "admin",
+            req.title.as_deref(),
+            folder_change,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let updated = state
+        .db
+        .get_item(&id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "文件不存在".into()))?;
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+struct BatchItemsReq {
+    ids: Vec<String>,
+    action: String, // "delete" | "move" | "favorite" | "unfavorite"
+    folder_id: Option<i64>,
+}
+
+async fn api_batch_items(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BatchItemsReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let user = authenticate(&state, &headers)?;
+    let ip = extract_client_ip(&headers);
+    if req.ids.is_empty() {
+        return Ok(Json(serde_json::json!({ "affected": 0, "skipped_favorites": 0 })));
+    }
+    let is_admin = user.role == "admin";
+    match req.action.as_str() {
+        "delete" => {
+            let (deleted_ids, skipped_fav) =
+                state.db.batch_delete_items(&req.ids, user.id, is_admin);
+            for id in &deleted_ids {
+                let _ = fs::remove_file(blob_path(&state.blobs_dir, id)).await;
+            }
+            if !deleted_ids.is_empty() {
+                state.db.log_audit(
+                    &ip,
+                    &user.username,
+                    "batch_delete",
+                    &format!("批量删除 {} 个文件", deleted_ids.len()),
+                );
+            }
+            Ok(Json(serde_json::json!({
+                "affected": deleted_ids.len(),
+                "skipped_favorites": skipped_fav
+            })))
+        }
+        "move" => {
+            let affected = state
+                .db
+                .batch_move_items(&req.ids, user.id, is_admin, req.folder_id)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            Ok(Json(serde_json::json!({ "affected": affected })))
+        }
+        "favorite" => {
+            let affected = state.db.batch_set_favorite(&req.ids, user.id, is_admin, true);
+            Ok(Json(serde_json::json!({ "affected": affected })))
+        }
+        "unfavorite" => {
+            let affected = state.db.batch_set_favorite(&req.ids, user.id, is_admin, false);
+            Ok(Json(serde_json::json!({ "affected": affected })))
+        }
+        _ => Err((StatusCode::BAD_REQUEST, "不支持的批量操作".into())),
+    }
+}
+
+async fn api_list_folders(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<Folder>>, (StatusCode, String)> {
+    let user = authenticate(&state, &headers)?;
+    let want_all = user.role == "admin" && q.all.as_deref() == Some("1");
+    Ok(Json(state.db.list_folders_for_user(user.id, want_all)))
+}
+
+#[derive(Deserialize)]
+struct CreateFolderReq {
+    name: String,
+    parent_id: Option<i64>,
+}
+
+async fn api_create_folder(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateFolderReq>,
+) -> Result<Json<Folder>, (StatusCode, String)> {
+    let user = authenticate(&state, &headers)?;
+    let folder = state
+        .db
+        .create_folder(user.id, &user.username, req.parent_id, &req.name)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(folder))
+}
+
+#[derive(Deserialize)]
+struct UpdateFolderReq {
+    name: Option<String>,
+    #[serde(default)]
+    parent_id: Option<serde_json::Value>,
+}
+
+async fn api_update_folder(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(fid): AxumPath<i64>,
+    Json(req): Json<UpdateFolderReq>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let user = authenticate(&state, &headers)?;
+    let parent_change = match req.parent_id {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::Number(n)) => Some(n.as_i64()),
+        _ => return Err((StatusCode::BAD_REQUEST, "无效的父文件夹 ID".into())),
+    };
+    state
+        .db
+        .update_folder(
+            fid,
+            user.id,
+            user.role == "admin",
+            req.name.as_deref(),
+            parent_change,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_delete_folder(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(fid): AxumPath<i64>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let user = authenticate(&state, &headers)?;
+    state
+        .db
+        .delete_folder(fid, user.id, user.role == "admin")
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_auto_organize_folders(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let user = authenticate(&state, &headers)?;
+    let (moved, created_folders) = state
+        .db
+        .auto_organize_game_recordings(user.id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(serde_json::json!({
+        "moved": moved,
+        "created_folders": created_folders
+    })))
 }
 
 fn is_item_expired(item: &ShareItem) -> bool {

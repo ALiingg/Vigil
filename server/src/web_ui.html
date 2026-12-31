@@ -6,346 +6,501 @@
 <meta name="theme-color" content="#111827" />
 <link rel="manifest" href="/manifest.webmanifest" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230a0a0a'/%3E%3Cpath d='M16 21h7l9 18 9-18h7L32 50z' fill='%23fff'/%3E%3Ccircle cx='32' cy='24' r='4.5' fill='%23fff'/%3E%3C/svg%3E" />
-<title>Vigil Share</title>
+<title>Vigil Share — 文件管理</title>
 <style>
   :root {
-    --bg: #f5f6f8;
-    --chrome: #f9fafb;
+    --bg: #f4f6f9;
+    --chrome: #f8fafc;
+    --sidebar: #ffffff;
     --card: #ffffff;
-    --hover: #f3f4f6;
-    --border: #e5e7eb;
-    --border-sub: #f0f1f4;
-    --text: #111827;
-    --text-2: #374151;
-    --muted: #6b7280;
+    --hover: #f1f5f9;
+    --selected: #e8f1fb;
+    --border: #e2e8f0;
+    --border-sub: #eef2f6;
+    --text: #0f172a;
+    --text-2: #334155;
+    --muted: #64748b;
     --accent: #0067c0;
-    --accent-bg: rgba(0, 103, 192, 0.08);
-    --pill: #f1f3f5;
-    --primary: #111827;
+    --accent-hover: #0056a3;
+    --accent-bg: rgba(0, 103, 192, 0.09);
+    --pill: #f1f5f9;
+    --primary: #0f172a;
     --primary-fg: #ffffff;
     --danger: #dc2626;
     --warn: #d97706;
     --ok: #10b981;
   }
   [data-theme="dark"] {
-    --bg: #111318;
-    --chrome: #161920;
-    --card: #1a1e26;
-    --hover: #222733;
-    --border: #2a303c;
-    --border-sub: #232833;
-    --text: #f3f4f6;
-    --text-2: #d1d5db;
-    --muted: #8b95a5;
+    --bg: #0d1016;
+    --chrome: #131720;
+    --sidebar: #11151e;
+    --card: #161b26;
+    --hover: #1e2534;
+    --selected: #1b2840;
+    --border: #262f40;
+    --border-sub: #1d2433;
+    --text: #f1f5f9;
+    --text-2: #cbd5e1;
+    --muted: #8b98ad;
     --accent: #38bdf8;
+    --accent-hover: #0ea5e9;
     --accent-bg: rgba(56, 189, 248, 0.12);
-    --pill: #232834;
-    --primary: #f3f4f6;
-    --primary-fg: #111827;
+    --pill: #1e2534;
+    --primary: #f1f5f9;
+    --primary-fg: #0f172a;
     --danger: #f87171;
     --warn: #fbbf24;
     --ok: #34d399;
   }
   * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
   body {
-    margin: 0;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
     background: var(--bg);
     color: var(--text);
-    min-height: 100vh;
     display: flex;
     flex-direction: column;
+    overflow: hidden;
   }
 
-  /* Login Screen */
+  /* Login */
   .login-gate { min-height: 100vh; display: none; align-items: center; justify-content: center; padding: 20px; }
   .login-gate.active { display: flex; }
   .login-card {
     width: 100%; max-width: 360px; background: var(--card); border: 1px solid var(--border);
-    border-radius: 10px; padding: 26px 24px; display: flex; flex-direction: column; gap: 12px;
-    box-shadow: 0 4px 20px rgba(0,0,0,.06);
+    border-radius: 12px; padding: 28px 24px; display: flex; flex-direction: column; gap: 12px;
+    box-shadow: 0 12px 32px rgba(0,0,0,.1);
   }
   .login-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
-  .login-err { color: var(--danger); font-size: 12px; display: none; padding: 6px 8px; border-radius: 6px; background: rgba(220,38,38,.08); }
+  .login-err { color: var(--danger); font-size: 12px; display: none; padding: 8px 10px; border-radius: 6px; background: rgba(220,38,38,.09); }
 
   /* App Shell */
-  .app-shell { display: none; flex-direction: column; min-height: 100vh; }
+  .app-shell { display: none; flex-direction: column; height: 100vh; width: 100vw; overflow: hidden; }
   .app-shell.active { display: flex; }
 
+  /* Top Bar */
   .topbar {
-    height: 48px; padding: 0 16px; background: var(--chrome); border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    position: sticky; top: 0; z-index: 20;
+    height: 50px; padding: 0 16px; background: var(--chrome); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
   }
-  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; white-space: nowrap; }
-  .search-wrap { flex: 1; max-width: 360px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14.5px; white-space: nowrap; }
+  .top-nav { display: flex; align-items: center; gap: 4px; margin-left: 10px; }
+  .nav-tab {
+    height: 30px; padding: 0 11px; border: 0; border-radius: 6px; background: transparent;
+    color: var(--muted); font-size: 13px; cursor: pointer; font-weight: 500;
+  }
+  .nav-tab:hover { background: var(--hover); color: var(--text); }
+  .nav-tab.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+  .search-wrap { flex: 1; max-width: 420px; }
   .search-input {
-    width: 100%; height: 30px; padding: 0 10px; border-radius: 6px;
+    width: 100%; height: 32px; padding: 0 12px; border-radius: 7px;
     border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 12.5px; outline: none;
   }
   .search-input:focus { border-color: var(--accent); }
-  .top-actions { display: flex; align-items: center; gap: 6px; }
-  .user-chip { font-size: 12px; color: var(--text-2); padding: 3px 8px; border-radius: 6px; background: var(--pill); font-weight: 500; }
+  .top-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .user-chip { font-size: 12px; color: var(--text-2); padding: 4px 9px; border-radius: 6px; background: var(--pill); font-weight: 500; }
 
-  .tabbar {
-    height: 38px; padding: 0 16px; background: var(--chrome); border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  }
-  .tabs { display: flex; height: 100%; gap: 4px; overflow-x: auto; }
-  .tab {
-    height: 100%; padding: 0 12px; border: 0; background: transparent;
-    color: var(--muted); font-size: 13px; cursor: pointer;
-    border-bottom: 2px solid transparent; white-space: nowrap;
-  }
-  .tab.active { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
-  .quota-wrap { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); white-space: nowrap; }
-  .quota-bar { width: 88px; height: 5px; border-radius: 99px; background: var(--border); overflow: hidden; }
-  .quota-bar > div { height: 100%; background: var(--accent); transition: width .2s; }
-
-  .main {
-    width: 100%; max-width: 1120px; margin: 0 auto; padding: 14px 16px 28px;
-    display: flex; flex-direction: column; gap: 12px; flex: 1;
-  }
-  .view { display: none; flex-direction: column; gap: 12px; }
-  .view.active { display: flex; }
-
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; }
-  .card-pad { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
-  .upload-grid { display: grid; grid-template-columns: 1.1fr 1fr; gap: 12px; }
-  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  @media (max-width: 780px) {
-    .upload-grid, .two-col { grid-template-columns: 1fr; }
-    .search-wrap, .quota-wrap { display: none; }
-  }
-
-  .dropzone {
-    border: 1.5px dashed var(--border); border-radius: 8px; padding: 20px 14px;
-    background: var(--chrome); text-align: center; cursor: pointer;
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-    gap: 6px; min-height: 128px; transition: border-color .15s, background .15s;
-  }
-  .dropzone.over { border-color: var(--accent); background: var(--accent-bg); }
-  .drop-title { font-size: 13.5px; font-weight: 600; }
-  .muted { font-size: 12px; color: var(--muted); }
-
-  textarea {
-    width: 100%; height: 92px; padding: 8px 10px; border-radius: 6px;
-    border: 1px solid var(--border); background: var(--chrome); color: var(--text);
-    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; resize: vertical; outline: none;
-  }
-  input[type="text"], input[type="password"], input[type="number"], select {
-    height: 30px; padding: 0 9px; border-radius: 6px;
-    border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 12.5px; outline: none;
-  }
-  textarea:focus, input:focus, select:focus { border-color: var(--accent); }
-
-  .opts-bar {
-    display: flex; align-items: center; justify-content: space-between;
-    flex-wrap: wrap; gap: 10px; padding-top: 8px; border-top: 1px solid var(--border-sub);
-    font-size: 12px; color: var(--muted);
-  }
-  .opts-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .opts-left label { display: flex; align-items: center; gap: 5px; }
-
+  /* Buttons & Inputs */
   .btn {
-    height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border);
-    background: var(--card); color: var(--text); font-size: 12px; font-weight: 500;
-    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-    text-decoration: none; white-space: nowrap;
+    height: 30px; padding: 0 11px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--card); color: var(--text); font-size: 12.5px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px; white-space: nowrap;
+    font-weight: 500; transition: background .12s, border-color .12s;
   }
   .btn:hover { background: var(--hover); }
-  .btn:disabled { opacity: .45; cursor: not-allowed; }
-  .btn-primary { background: var(--primary); border-color: var(--primary); color: var(--primary-fg); }
-  .btn-primary:hover { opacity: .9; background: var(--primary); }
+  .btn-primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+  .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
   .btn-ghost { border-color: transparent; background: transparent; color: var(--text-2); }
-  .btn-ghost:hover { background: var(--hover); }
+  .btn-ghost:hover { background: var(--hover); color: var(--text); }
   .btn-danger { color: var(--danger); }
-  .btn-fav { color: var(--warn); }
-
-  /* Upload Queue */
-  .queue { display: flex; flex-direction: column; gap: 6px; }
-  .q-item {
-    padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border-sub);
-    background: var(--chrome); display: flex; flex-direction: column; gap: 5px; font-size: 12px;
+  .btn-danger-solid { background: var(--danger); color: #fff; border-color: var(--danger); font-weight: 600; }
+  .btn-danger-solid:hover { opacity: .9; }
+  .btn-sm { height: 26px; padding: 0 8px; font-size: 12px; }
+  input[type=text], input[type=password], input[type=number], select, textarea {
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    border-radius: 6px; font-size: 12.5px; outline: none; padding: 0 9px; height: 32px;
   }
-  .q-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  textarea { height: 140px; padding: 9px 10px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; resize: vertical; }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  .muted { font-size: 12px; color: var(--muted); }
+  .pill { font-size: 11px; padding: 2px 7px; border-radius: 5px; background: var(--pill); color: var(--text-2); font-weight: 600; display: inline-flex; align-items: center; gap: 3px; }
+
+  /* Views */
+  .view { display: none; flex: 1; min-height: 0; overflow: hidden; }
+  .view.active { display: flex; }
+
+  /* ===== Synology Drive Style File Manager Layout ===== */
+  .fm-layout { display: flex; flex: 1; min-height: 0; width: 100%; overflow: hidden; }
+
+  /* Left Sidebar */
+  .fm-sidebar {
+    width: 248px; flex-shrink: 0; background: var(--sidebar); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .sb-actions { padding: 12px; display: flex; gap: 6px; border-bottom: 1px solid var(--border-sub); }
+  .sb-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 2px; }
+  .sb-sec-title {
+    font-size: 11px; font-weight: 700; color: var(--muted); letter-spacing: .04em;
+    padding: 10px 8px 4px; display: flex; align-items: center; justify-content: space-between;
+  }
+  .sb-item {
+    height: 32px; padding: 0 10px; border-radius: 7px; cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 13px; color: var(--text-2); user-select: none; transition: background .1s;
+  }
+  .sb-item:hover { background: var(--hover); color: var(--text); }
+  .sb-item.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+  .sb-item.drag-over { outline: 2px dashed var(--accent); background: var(--accent-bg); }
+  .sb-item-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .sb-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sb-cnt { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .sb-folder-ops { display: none; gap: 2px; flex-shrink: 0; }
+  .sb-item:hover .sb-folder-ops { display: flex; }
+  .sb-item:hover .sb-cnt-hide { display: none; }
+  .sb-icon-btn {
+    width: 20px; height: 20px; border: 0; border-radius: 4px; background: transparent;
+    color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; font-size: 12px;
+  }
+  .sb-icon-btn:hover { background: var(--border); color: var(--text); }
+
+  .sb-footer {
+    padding: 10px 12px; border-top: 1px solid var(--border); background: var(--chrome);
+    display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+  }
+  .quota-bar { width: 100%; height: 6px; border-radius: 99px; background: var(--border); overflow: hidden; }
+  .quota-bar > div { height: 100%; background: var(--accent); transition: width .25s; }
+
+  /* Center Explorer */
+  .fm-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); overflow: hidden; }
+  .fm-toolbar {
+    min-height: 48px; padding: 8px 16px; background: var(--card); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; flex-shrink: 0;
+  }
+  .breadcrumbs { display: flex; align-items: center; gap: 4px; font-size: 13.5px; min-width: 0; flex-wrap: wrap; }
+  .crumb {
+    padding: 3px 7px; border-radius: 6px; cursor: pointer; color: var(--text-2); font-weight: 500;
+  }
+  .crumb:hover { background: var(--hover); color: var(--text); }
+  .crumb.current { color: var(--text); font-weight: 700; cursor: default; }
+  .crumb.current:hover { background: transparent; }
+  .crumb-sep { color: var(--muted); font-size: 12px; }
+
+  .tb-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+  /* Batch Action Bar */
+  .batch-bar {
+    display: none; padding: 8px 16px; background: var(--selected); border-bottom: 1px solid var(--accent);
+    align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; flex-shrink: 0;
+  }
+  .batch-bar.open { display: flex; }
+
+  /* Upload Options Collapsible Strip */
+  .upload-opts-bar {
+    display: none; padding: 8px 16px; background: var(--chrome); border-bottom: 1px solid var(--border);
+    align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; flex-shrink: 0; font-size: 12px;
+  }
+  .upload-opts-bar.open { display: flex; }
+  .opts-group { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .opts-group label { display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); }
+
+  /* File List / Grid Container */
+  .fm-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0; }
+  .tbl-head {
+    position: sticky; top: 0; z-index: 5; background: var(--chrome); border-bottom: 1px solid var(--border);
+    display: grid; grid-template-columns: 36px 28px 1fr 100px 64px 124px 210px;
+    align-items: center; padding: 7px 14px; font-size: 11.5px; font-weight: 600; color: var(--muted);
+    user-select: none;
+  }
+  .th-sort { cursor: pointer; display: inline-flex; align-items: center; gap: 3px; }
+  .th-sort:hover { color: var(--text); }
+
+  .fm-row {
+    display: grid; grid-template-columns: 36px 28px 1fr 100px 64px 124px 210px;
+    align-items: center; padding: 8px 14px; border-bottom: 1px solid var(--border-sub);
+    background: var(--card); font-size: 13px; cursor: pointer; transition: background .08s;
+  }
+  .fm-row:hover { background: var(--hover); }
+  .fm-row.selected { background: var(--selected); }
+  .fm-row.drag-over { outline: 2px dashed var(--accent); background: var(--accent-bg); }
+  .name-cell { display: flex; align-items: center; gap: 9px; min-width: 0; padding-right: 10px; }
+  .f-badge {
+    width: 28px; height: 28px; border-radius: 6px; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
+  }
+  .f-badge.folder { background: rgba(245,158,11,.15); color: #d97706; font-size: 15px; }
+  .f-badge.video { background: rgba(124,92,255,.14); color: #7c5cff; }
+  .f-badge.image { background: rgba(16,185,129,.14); color: #059669; }
+  .f-badge.text { background: rgba(14,165,233,.14); color: #0284c7; }
+  .f-badge.file { background: var(--pill); color: var(--muted); }
+  .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--text); }
+  .star-btn {
+    border: 0; background: transparent; cursor: pointer; font-size: 15px; color: var(--muted);
+    padding: 0; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .star-btn.on { color: var(--warn); }
+  .row-ops { display: flex; align-items: center; justify-content: flex-end; gap: 3px; }
+  .row-op {
+    height: 24px; padding: 0 7px; border: 0; border-radius: 5px; background: transparent;
+    color: var(--text-2); font-size: 12px; cursor: pointer;
+  }
+  .row-op:hover { background: var(--border); color: var(--text); }
+  .row-op.danger { color: var(--danger); }
+
+  /* Grid View */
+  .fm-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+    gap: 12px; padding: 14px 16px;
+  }
+  .g-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px; display: flex; flex-direction: column; gap: 8px; cursor: pointer;
+    position: relative; transition: border-color .12s, background .12s;
+  }
+  .g-card:hover { border-color: var(--accent); background: var(--hover); }
+  .g-card.selected { border-color: var(--accent); background: var(--selected); }
+  .g-thumb {
+    height: 104px; border-radius: 7px; background: var(--chrome); overflow: hidden;
+    display: flex; align-items: center; justify-content: center; position: relative;
+  }
+  .g-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .g-check { position: absolute; top: 8px; left: 8px; z-index: 2; }
+  .g-title { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .g-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+
+  /* Right Inspector / Preview Drawer */
+  .fm-inspector {
+    width: 340px; flex-shrink: 0; background: var(--card); border-left: 1px solid var(--border);
+    display: none; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .fm-inspector.open { display: flex; }
+  .ins-head {
+    height: 48px; padding: 0 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+  }
+  .ins-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .ins-preview {
+    width: 100%; aspect-ratio: 16/9; border-radius: 8px; background: #090b10; overflow: hidden;
+    display: flex; align-items: center; justify-content: center; color: #8b95a5; font-size: 12px;
+  }
+  .ins-preview video, .ins-preview img { width: 100%; height: 100%; object-fit: contain; }
+  .ins-kv { display: grid; grid-template-columns: 76px 1fr; gap: 6px 8px; font-size: 12px; }
+  .ins-k { color: var(--muted); }
+  .ins-v { color: var(--text); word-break: break-all; }
+  .ins-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+
+  /* Floating Upload Tray (Bottom Right) */
+  .upload-tray {
+    position: fixed; right: 18px; bottom: 18px; width: 370px; max-width: calc(100vw - 36px);
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: 0 14px 36px rgba(0,0,0,.22); z-index: 60; display: none; flex-direction: column; overflow: hidden;
+  }
+  .upload-tray.open { display: flex; }
+  .tray-head {
+    padding: 9px 12px; background: var(--chrome); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 600;
+  }
+  .tray-list { max-height: 260px; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .q-item { padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border-sub); background: var(--chrome); display: flex; flex-direction: column; gap: 5px; }
+  .q-top { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; align-items: center; }
   .q-bar { height: 4px; border-radius: 99px; background: var(--border); overflow: hidden; }
   .q-bar > div { height: 100%; background: var(--accent); transition: width .12s; }
 
-  /* Filter Pills */
-  .filter-bar {
-    padding: 10px 14px; border-bottom: 1px solid var(--border-sub);
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  /* Full-Window Drag Overlay */
+  .drop-overlay {
+    position: fixed; inset: 0; z-index: 80; background: rgba(0, 103, 192, 0.14);
+    backdrop-filter: blur(2px); display: none; align-items: center; justify-content: center; pointer-events: none;
   }
-  .filter-pills { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-  .fpill {
-    height: 26px; padding: 0 10px; border-radius: 6px; border: 1px solid transparent;
-    background: transparent; color: var(--muted); font-size: 12px; cursor: pointer;
+  .drop-overlay.show { display: flex; }
+  .drop-box {
+    padding: 28px 44px; border-radius: 14px; background: var(--card); border: 2px dashed var(--accent);
+    box-shadow: 0 16px 40px rgba(0,0,0,.2); text-align: center;
   }
-  .fpill.active { background: var(--pill); color: var(--text); font-weight: 600; border-color: var(--border); }
 
-  /* Dense Table */
-  .tbl-header, .tbl-row {
-    display: grid; grid-template-columns: 34px 60px 1fr 78px 56px 104px 214px;
-    align-items: center; gap: 8px; padding: 8px 14px; font-size: 12.5px;
-  }
-  @media (max-width: 780px) {
-    .tbl-header { display: none; }
-    .tbl-row { grid-template-columns: 28px 1fr auto; }
-    .hide-sm { display: none; }
-  }
-  .tbl-header {
-    background: var(--chrome); border-bottom: 1px solid var(--border);
-    color: var(--muted); font-size: 11.5px; padding-top: 6px; padding-bottom: 6px;
-  }
-  .tbl-row { border-bottom: 1px solid var(--border-sub); }
-  .tbl-row:last-child { border-bottom: 0; }
-  .tbl-row:hover { background: var(--hover); }
-  .pill {
-    display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 10.5px;
-    font-weight: 600; background: var(--pill); color: var(--text-2); text-transform: uppercase;
-  }
-  .title-link {
-    color: var(--text); text-decoration: none; font-weight: 500;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block;
-  }
-  .title-link:hover { color: var(--accent); }
-  .row-actions { display: flex; justify-content: flex-end; gap: 2px; }
-
-  /* Grid View */
-  .grid-list {
-    padding: 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px;
-  }
-  .g-card {
-    border: 1px solid var(--border); border-radius: 8px; background: var(--chrome);
-    padding: 10px; display: flex; flex-direction: column; gap: 8px;
-  }
-  .g-thumb {
-    height: 112px; border-radius: 6px; background: #0e1117; overflow: hidden;
-    display: flex; align-items: center; justify-content: center; color: #9ca3af; font-size: 12px; font-weight: 600;
-  }
-  .g-thumb img { width: 100%; height: 100%; object-fit: cover; }
-
-  /* Admin & Tokens Tables */
+  /* Account / Admin Scroll Views */
+  .page-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 20px 32px; }
+  .page-inner { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 9px; }
+  .card-pad { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .kpi-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .kpi { padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; }
+  .kpi-val { font-size: 20px; font-weight: 700; }
+  .filter-bar { padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
   .simple-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  .simple-tbl th, .simple-tbl td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--border-sub); }
-  .simple-tbl th { background: var(--chrome); color: var(--muted); font-size: 11.5px; font-weight: 500; }
-  .kpi-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-  @media (max-width: 640px) { .kpi-row { grid-template-columns: 1fr; } }
-  .kpi { padding: 12px 14px; }
-  .kpi-val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+  .simple-tbl th { text-align: left; padding: 8px 12px; font-size: 11.5px; color: var(--muted); border-bottom: 1px solid var(--border); background: var(--chrome); }
+  .simple-tbl td { padding: 9px 12px; border-bottom: 1px solid var(--border-sub); }
+  .secret-box { padding: 9px 10px; border-radius: 6px; background: var(--chrome); border: 1px solid var(--border); font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
 
-  .statusbar {
-    height: 28px; padding: 0 16px; background: var(--chrome); border-top: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--muted);
-  }
-  .dot-ok { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); display: inline-block; }
-
-  /* Modals & Toast */
+  /* Modals */
   .modal-bg {
-    position: fixed; inset: 0; background: rgba(0,0,0,.45);
-    display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
+    position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none;
+    align-items: center; justify-content: center; z-index: 90; padding: 16px;
   }
   .modal-bg.open { display: flex; }
   .modal {
-    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-    padding: 18px; width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: 12px;
-    box-shadow: 0 10px 30px rgba(0,0,0,.22);
+    width: 100%; max-width: 400px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 11px; padding: 18px; display: flex; flex-direction: column; gap: 12px;
+    box-shadow: 0 20px 48px rgba(0,0,0,.28);
   }
-  .secret-box {
-    padding: 10px; border-radius: 6px; background: var(--chrome); border: 1px solid var(--border);
-    font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all;
-  }
-  .qr-wrap { background: #ffffff; padding: 14px; border-radius: 8px; display: flex; justify-content: center; }
+  .qr-wrap { padding: 10px; background: #fff; border-radius: 8px; display: inline-flex; }
   .toast {
-    position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%);
-    background: #111827; color: #fff; padding: 7px 14px; border-radius: 6px;
-    font-size: 12.5px; opacity: 0; pointer-events: none; transition: opacity .18s; z-index: 60;
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(16px);
+    background: var(--primary); color: var(--primary-fg); padding: 8px 16px; border-radius: 8px;
+    font-size: 12.5px; font-weight: 500; opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s; z-index: 120;
   }
-  .toast.show { opacity: 1; }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .empty-state { padding: 64px 20px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 10px; }
+
+  @media (max-width: 960px) {
+    .fm-sidebar { width: 200px; }
+    .fm-inspector { position: fixed; right: 0; top: 50px; bottom: 0; z-index: 40; box-shadow: -8px 0 24px rgba(0,0,0,.2); }
+    .tbl-head, .fm-row { grid-template-columns: 32px 24px 1fr 86px 140px; }
+    .col-views, .col-time { display: none; }
+  }
+  @media (max-width: 680px) {
+    .fm-sidebar { display: none; }
+    .two-col, .kpi-row { grid-template-columns: 1fr; }
+    .search-wrap { display: none; }
+  }
 </style>
 </head>
 <body>
+
   <!-- Login Gate -->
   <div id="loginGate" class="login-gate">
     <form class="login-card" onsubmit="submitLogin(event)">
       <div class="login-head">
-        <svg width="26" height="26" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0a0a0a"/><path d="M16 21h7l9 18 9-18h7L32 50z" fill="#fff"/><circle cx="32" cy="24" r="4.5" fill="#fff"/></svg>
+        <svg width="24" height="24" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#111827"/><path d="M16 21h7l9 18 9-18h7L32 50z" fill="#fff"/><circle cx="32" cy="24" r="4.5" fill="#fff"/></svg>
         <div>
           <div style="font-weight:700;font-size:15px">Vigil Share</div>
-          <div class="muted">账号登录</div>
+          <div class="muted">私有高速云盘与文件分享</div>
         </div>
       </div>
       <div id="loginErr" class="login-err"></div>
-      <input id="loginUser" type="text" placeholder="用户名" autocomplete="username" required style="height:36px;width:100%" />
-      <input id="loginPass" type="password" placeholder="密码" autocomplete="current-password" required style="height:36px;width:100%" />
-      <button type="submit" id="loginBtn" class="btn btn-primary" style="height:36px;width:100%;font-size:13.5px">登录</button>
-      <div style="border-top:1px solid var(--border);margin:10px 0 4px;padding-top:12px">
-        <div class="muted" style="font-size:12px;margin-bottom:6px">有字母分享码？免登录直达</div>
-        <div style="display:flex;gap:6px">
-          <input id="guestCodeInput" type="text" maxlength="12" placeholder="输入字母码，如 KMXPQR"
-                 oninput="this.value=this.value.replace(/[^a-zA-Z]/g,'').toUpperCase()"
-                 onkeydown="if(event.key==='Enter'){event.preventDefault();openByShareCode();}"
-                 style="height:34px;flex:1;font-family:Consolas,monospace;letter-spacing:2px;text-transform:uppercase" />
-          <button type="button" class="btn" style="height:34px;white-space:nowrap" onclick="openByShareCode()">打开</button>
-        </div>
-        <div id="guestCodeErr" class="login-err" style="margin-top:6px"></div>
-      </div>
+      <input id="loginUser" type="text" placeholder="用户名" autocomplete="username" required />
+      <input id="loginPass" type="password" placeholder="密码" autocomplete="current-password" required />
+      <button type="submit" class="btn btn-primary" style="height:36px">登录</button>
     </form>
   </div>
 
-  <!-- Main Workspace -->
+  <!-- Main App -->
   <div id="appShell" class="app-shell">
     <div class="topbar">
-      <div class="brand">
-        <svg width="20" height="20" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0a0a0a"/><path d="M16 21h7l9 18 9-18h7L32 50z" fill="#fff"/><circle cx="32" cy="24" r="4.5" fill="#fff"/></svg>
-        <span>Vigil Share</span>
+      <div style="display:flex;align-items:center;gap:6px">
+        <div class="brand">
+          <svg width="20" height="20" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#111827"/><path d="M16 21h7l9 18 9-18h7L32 50z" fill="#fff"/><circle cx="32" cy="24" r="4.5" fill="#fff"/></svg>
+          <span>Vigil Share</span>
+        </div>
+        <div class="top-nav">
+          <button class="nav-tab active" data-view="cloud" onclick="switchView('cloud', this)">文件管理</button>
+          <button class="nav-tab" data-view="account" onclick="switchView('account', this)">账号与令牌</button>
+          <button class="nav-tab" id="adminTabBtn" data-view="admin" style="display:none" onclick="switchView('admin', this)">管理员</button>
+        </div>
       </div>
+
       <div class="search-wrap">
-        <input id="searchBox" class="search-input" type="text" placeholder="搜索文件名、标题或字母分享码..." oninput="renderItems()" />
+        <input id="searchInput" class="search-input" type="text" placeholder="搜索文件名、标题或 6 位分享码..." oninput="renderExplorer()" />
       </div>
+
       <div class="top-actions">
-        <span id="userChip" class="user-chip">-</span>
-        <button class="btn" id="themeBtn" onclick="toggleTheme()">深色</button>
-        <button class="btn btn-ghost" onclick="doLogout()">退出</button>
+        <span class="user-chip" id="userChip">-</span>
+        <button class="btn btn-sm" id="themeBtn" onclick="toggleTheme()">深色</button>
+        <button class="btn btn-sm btn-ghost" onclick="doLogout()">退出</button>
       </div>
     </div>
 
-    <div class="tabbar">
-      <div class="tabs">
-        <button class="tab active" data-view="cloud" onclick="switchView('cloud', this)">云盘</button>
-        <button class="tab" data-view="account" onclick="switchView('account', this)">账号与令牌</button>
-        <button class="tab" id="adminTabBtn" data-view="admin" style="display:none" onclick="switchView('admin', this)">管理员</button>
-      </div>
-      <div class="quota-wrap">
-        <span id="quotaText">-</span>
-        <div class="quota-bar"><div id="quotaBar" style="width:0%"></div></div>
-      </div>
-    </div>
+    <!-- View 1: Synology Drive Style File Manager -->
+    <div id="view-cloud" class="view active">
+      <div class="fm-layout">
+        <!-- Left Sidebar -->
+        <aside class="fm-sidebar">
+          <div class="sb-actions">
+            <button class="btn btn-primary" style="flex:1" onclick="triggerUpload()">＋ 上传文件</button>
+            <button class="btn" title="新建文件夹" onclick="openNewFolderModal()">📁+</button>
+            <input id="fileInput" type="file" multiple style="display:none" onchange="enqueueFiles(this.files); this.value='';" />
+          </div>
 
-    <div class="main">
-      <!-- View 1: Cloud Drive -->
-      <div id="view-cloud" class="view active">
-        <div class="card card-pad">
-          <div class="upload-grid">
-            <div id="dropzone" class="dropzone" onclick="document.getElementById('fileInput').click()">
-              <div class="drop-title">拖拽 / 点击上传文件</div>
-              <div class="muted">支持多选与 Ctrl+V 粘贴截图 / 文本</div>
-              <input id="fileInput" type="file" multiple style="display:none" onchange="enqueueFiles(this.files); this.value='';" />
+          <div class="sb-scroll">
+            <div class="sb-item active" id="nav-myfiles" onclick="enterDriveRoot()"
+                 ondragover="onFolderDragOver(event, null)" ondragleave="onFolderDragLeave(event)" ondrop="onFolderDrop(event, null)">
+              <div class="sb-item-left"><span>🗂</span><span class="sb-item-name">我的文件</span></div>
+              <span class="sb-cnt" id="cnt-root">0</span>
             </div>
-            <div style="display:flex;flex-direction:column;gap:8px">
-              <textarea id="pasteBox" placeholder="粘贴文本或代码..."></textarea>
-              <div style="display:flex;gap:6px">
-                <input id="pasteName" type="text" placeholder="文件名 (如 note.txt / app.json)" style="flex:1" />
-                <button class="btn btn-primary" onclick="uploadText()">生成文本链接</button>
+            <div class="sb-item" id="nav-recent" onclick="enterSmartView('recent')">
+              <div class="sb-item-left"><span>🕒</span><span class="sb-item-name">全部文件</span></div>
+              <span class="sb-cnt" id="cnt-all">0</span>
+            </div>
+            <div class="sb-item" id="nav-fav" onclick="enterSmartView('fav')">
+              <div class="sb-item-left"><span>★</span><span class="sb-item-name">我的收藏</span></div>
+              <span class="sb-cnt" id="cnt-fav">0</span>
+            </div>
+
+            <div class="sb-sec-title"><span>按类型浏览</span></div>
+            <div class="sb-item" id="nav-video" onclick="enterSmartView('video')">
+              <div class="sb-item-left"><span>🎬</span><span class="sb-item-name">视频录像</span></div>
+              <span class="sb-cnt" id="cnt-video">0</span>
+            </div>
+            <div class="sb-item" id="nav-image" onclick="enterSmartView('image')">
+              <div class="sb-item-left"><span>🖼</span><span class="sb-item-name">图片</span></div>
+              <span class="sb-cnt" id="cnt-image">0</span>
+            </div>
+            <div class="sb-item" id="nav-text" onclick="enterSmartView('text')">
+              <div class="sb-item-left"><span>📄</span><span class="sb-item-name">文本与代码</span></div>
+              <span class="sb-cnt" id="cnt-text">0</span>
+            </div>
+            <div class="sb-item" id="nav-file" onclick="enterSmartView('file')">
+              <div class="sb-item-left"><span>📦</span><span class="sb-item-name">其他文件</span></div>
+              <span class="sb-cnt" id="cnt-file">0</span>
+            </div>
+
+            <div class="sb-sec-title">
+              <span>我的文件夹</span>
+              <button class="sb-icon-btn" title="新建文件夹" onclick="openNewFolderModal()">＋</button>
+            </div>
+            <div id="folderTree"></div>
+          </div>
+
+          <div class="sb-footer">
+            <button class="btn btn-sm" style="width:100%" onclick="autoOrganizeGames()" title="将根目录中的 Vigil 游戏录像按游戏名自动归类到文件夹">✨ 按游戏自动归类</button>
+            <div>
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:4px">
+                <span class="muted">存储空间</span>
+                <span id="quotaText" style="font-weight:600">-</span>
               </div>
+              <div class="quota-bar"><div id="quotaFill" style="width:0%"></div></div>
+              <div class="muted" id="uploadLimitHint" style="font-size:11px;margin-top:4px"></div>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Center File Explorer -->
+        <main class="fm-main">
+          <div class="fm-toolbar">
+            <div id="breadcrumbs" class="breadcrumbs"></div>
+            <div class="tb-right">
+              <label id="adminAllToggle" style="display:none;align-items:center;gap:4px;font-size:12px;color:var(--text-2);cursor:pointer">
+                <input type="checkbox" id="chkAllUsers" onchange="refreshAll()" /> 全部用户
+              </label>
+              <button class="btn btn-sm" onclick="openPasteModal()">📋 粘贴文本</button>
+              <button class="btn btn-sm" id="uploadOptsBtn" onclick="toggleUploadOpts()">⚙ 上传选项</button>
+              <select id="sortSelect" style="height:26px;font-size:12px" onchange="renderExplorer()">
+                <option value="time_desc">最新上传</option>
+                <option value="time_asc">最早上传</option>
+                <option value="size_desc">体积最大</option>
+                <option value="size_asc">体积最小</option>
+                <option value="name_asc">名称 A-Z</option>
+              </select>
+              <button class="btn btn-sm" id="layoutBtn" onclick="toggleLayout()">网格</button>
+              <button class="btn btn-sm btn-ghost" onclick="refreshAll()" title="刷新">↻</button>
             </div>
           </div>
 
-          <div class="opts-bar">
-            <div class="opts-left">
+          <!-- Optional Upload Settings Strip -->
+          <div id="uploadOptsBar" class="upload-opts-bar">
+            <div class="opts-group">
               <label>有效期
-                <select id="expireHours">
+                <select id="expireHours" style="height:26px">
                   <option value="1">1 小时</option>
                   <option value="24">1 天</option>
                   <option value="168">7 天</option>
@@ -353,135 +508,201 @@
                   <option value="0">永久</option>
                 </select>
               </label>
-              <label>访问密码 <input id="pw" type="text" placeholder="留空不加密" style="width:110px" /></label>
+              <label>访问密码 <input id="pw" type="text" placeholder="留空不加密" style="width:110px;height:26px" /></label>
               <label style="cursor:pointer"><input id="burn" type="checkbox" /> 阅后即焚</label>
               <label style="cursor:pointer"><input id="favOnUpload" type="checkbox" /> 收藏保护</label>
             </div>
-            <div class="muted" id="uploadLimitHint"></div>
+            <div class="muted">拖拽文件到窗口任意位置即可直接上传到当前目录</div>
           </div>
 
-          <div id="queue" class="queue"></div>
-        </div>
-
-        <div class="card">
-          <div class="filter-bar">
-            <div class="filter-pills">
-              <button class="fpill active" onclick="setKindFilter('all', this)">全部</button>
-              <button class="fpill" onclick="setKindFilter('video', this)">视频</button>
-              <button class="fpill" onclick="setKindFilter('image', this)">图片</button>
-              <button class="fpill" onclick="setKindFilter('text', this)">文本</button>
-              <button class="fpill" onclick="setKindFilter('file', this)">文件</button>
-              <button class="fpill" onclick="setKindFilter('fav', this)">★ 收藏</button>
+          <!-- Multi-Select Batch Action Bar -->
+          <div id="batchBar" class="batch-bar">
+            <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;font-weight:600">
+              <span id="batchCountText">已选 0 项</span>
+              <span class="muted" id="batchSizeText"></span>
             </div>
-            <div style="display:flex;align-items:center;gap:6px">
-              <label id="adminAllToggle" style="display:none;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer">
-                <input type="checkbox" id="showAllUsers" onchange="loadItems()" /> 全部用户
-              </label>
-              <button class="btn btn-ghost" id="layoutBtn" onclick="toggleLayout()">网格视图</button>
-              <button class="btn btn-ghost" onclick="refreshAll()">刷新</button>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" onclick="openMoveModal(Array.from(selectedIds))">📁 移动到...</button>
+              <button class="btn btn-sm" onclick="batchAction('favorite')">★ 批量收藏</button>
+              <button class="btn btn-sm" onclick="batchAction('unfavorite')">☆ 取消收藏</button>
+              <button class="btn btn-sm btn-danger-solid" onclick="confirmBatchDelete()">🗑 批量删除</button>
+              <button class="btn btn-sm btn-ghost" onclick="clearSelection()">取消选择</button>
             </div>
           </div>
 
-          <div id="tblHeader" class="tbl-header">
-            <div></div>
-            <div>类型</div>
-            <div>名称</div>
-            <div>大小</div>
-            <div>浏览</div>
-            <div>时间</div>
-            <div style="text-align:right">操作</div>
+          <!-- Explorer Content -->
+          <div class="fm-scroll" id="fmScroll">
+            <div id="tblHeader" class="tbl-head">
+              <div><input type="checkbox" id="chkSelectAll" onchange="toggleSelectAll(this.checked)" /></div>
+              <div></div>
+              <div class="th-sort" onclick="cycleSort('name')">名称</div>
+              <div class="th-sort" onclick="cycleSort('size')">大小</div>
+              <div class="col-views">浏览</div>
+              <div class="th-sort col-time" onclick="cycleSort('time')">时间</div>
+              <div style="text-align:right">操作</div>
+            </div>
+            <div id="itemsContainer"></div>
           </div>
-          <div id="itemsContainer"></div>
-        </div>
+        </main>
+
+        <!-- Right Inspector / Quick Preview Panel -->
+        <aside id="fmInspector" class="fm-inspector">
+          <div class="ins-head">
+            <strong style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" id="insTitle">文件详情</strong>
+            <button class="btn btn-sm btn-ghost" onclick="closeInspector()">✕</button>
+          </div>
+          <div class="ins-body" id="insBody"></div>
+        </aside>
       </div>
+    </div>
 
-      <!-- View 2: Account & API Tokens -->
-      <div id="view-account" class="view">
-        <div class="two-col">
-          <div class="card card-pad">
-            <div style="font-weight:600;font-size:14px">修改密码</div>
-            <form onsubmit="submitChangePass(event)" style="display:flex;flex-direction:column;gap:8px">
-              <input id="curPass" type="password" placeholder="当前密码" required />
-              <input id="newPass" type="password" placeholder="新密码（至少 8 位）" minlength="8" required />
-              <input id="newPass2" type="password" placeholder="确认新密码" minlength="8" required />
-              <div style="display:flex;justify-content:flex-end">
-                <button type="submit" class="btn btn-primary">更新密码</button>
+    <!-- View 2: Account & API Tokens -->
+    <div id="view-account" class="view">
+      <div class="page-scroll">
+        <div class="page-inner">
+          <div class="two-col">
+            <div class="card card-pad">
+              <div style="font-weight:600;font-size:14px">修改密码</div>
+              <form onsubmit="submitChangePass(event)" style="display:flex;flex-direction:column;gap:8px">
+                <input id="curPass" type="password" placeholder="当前密码" required />
+                <input id="newPass" type="password" placeholder="新密码（至少 8 位）" minlength="8" required />
+                <input id="newPass2" type="password" placeholder="确认新密码" minlength="8" required />
+                <div style="display:flex;justify-content:flex-end">
+                  <button type="submit" class="btn btn-primary">更新密码</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card card-pad">
+              <div style="font-weight:600;font-size:14px">个人 API 令牌（Vigil 桌面端专用）</div>
+              <form onsubmit="createApiToken(event)" style="display:flex;gap:8px">
+                <input id="tokenName" type="text" placeholder="设备备注（如 台式机）" style="flex:1" required />
+                <button type="submit" class="btn btn-primary">创建令牌</button>
+              </form>
+              <div id="newTokenBox" style="display:none;flex-direction:column;gap:6px">
+                <div class="muted" style="color:var(--warn)">令牌明文仅显示这一次，请立即复制保存：</div>
+                <div id="newTokenSecret" class="secret-box"></div>
+                <div><button class="btn btn-sm" onclick="copyText(document.getElementById('newTokenSecret').textContent)">复制令牌</button></div>
               </div>
-            </form>
-          </div>
-
-          <div class="card card-pad">
-            <div style="font-weight:600;font-size:14px">个人 API 令牌（Vigil 桌面端专用）</div>
-            <form onsubmit="createApiToken(event)" style="display:flex;gap:8px">
-              <input id="tokenName" type="text" placeholder="设备备注（如 台式机）" style="flex:1" required />
-              <button type="submit" class="btn btn-primary">创建令牌</button>
-            </form>
-            <div id="newTokenBox" style="display:none;flex-direction:column;gap:6px">
-              <div class="muted" style="color:var(--warn)">令牌明文仅显示这一次，请立即复制保存：</div>
-              <div id="newTokenSecret" class="secret-box"></div>
-              <div><button class="btn" onclick="copyText(document.getElementById('newTokenSecret').textContent)">复制令牌</button></div>
             </div>
           </div>
-        </div>
 
-        <div class="card">
-          <div class="filter-bar">
-            <div style="font-weight:600;font-size:13.5px">已签发的 API 令牌</div>
-            <button class="btn btn-ghost" onclick="loadTokens()">刷新</button>
+          <div class="card">
+            <div class="filter-bar">
+              <div style="font-weight:600;font-size:13.5px">已签发的 API 令牌</div>
+              <button class="btn btn-sm btn-ghost" onclick="loadTokens()">刷新</button>
+            </div>
+            <table class="simple-tbl">
+              <thead><tr><th>名称</th><th>前缀</th><th>创建时间</th><th>最后使用</th><th style="text-align:right">操作</th></tr></thead>
+              <tbody id="tokensBody"></tbody>
+            </table>
           </div>
-          <table class="simple-tbl">
-            <thead><tr><th>名称</th><th>前缀</th><th>创建时间</th><th>最后使用</th><th style="text-align:right">操作</th></tr></thead>
-            <tbody id="tokensBody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- View 3: Admin Panel -->
-      <div id="view-admin" class="view">
-        <div class="kpi-row">
-          <div class="card kpi"><div class="muted">用户总数</div><div class="kpi-val" id="admUsersCnt">-</div></div>
-          <div class="card kpi"><div class="muted">文件总数</div><div class="kpi-val" id="admItemsCnt">-</div></div>
-          <div class="card kpi"><div class="muted">全站存储</div><div class="kpi-val" id="admStorage">-</div></div>
-        </div>
-
-        <div class="card card-pad">
-          <div style="font-weight:600;font-size:14px">创建新用户</div>
-          <form onsubmit="adminCreateUser(event)" style="display:flex;gap:8px;flex-wrap:wrap">
-            <input id="cuName" type="text" placeholder="用户名" required style="width:150px" />
-            <input id="cuPass" type="password" placeholder="初始密码 (≥8位)" minlength="8" required style="width:170px" />
-            <select id="cuRole" style="width:100px">
-              <option value="user">普通用户</option>
-              <option value="admin">管理员</option>
-            </select>
-            <input id="cuQuota" type="number" step="1" min="1" value="15" placeholder="配额 GB" style="width:100px" />
-            <button type="submit" class="btn btn-primary">创建账号</button>
-          </form>
-        </div>
-
-        <div class="card">
-          <div class="filter-bar">
-            <div style="font-weight:600;font-size:13.5px">用户管理</div>
-            <button class="btn btn-ghost" onclick="loadAdmin()">刷新</button>
-          </div>
-          <table class="simple-tbl">
-            <thead><tr><th>用户名</th><th>角色</th><th>已用 / 配额</th><th>文件</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
-            <tbody id="admUsersBody"></tbody>
-          </table>
-        </div>
-
-        <div class="card">
-          <div class="filter-bar"><div style="font-weight:600;font-size:13.5px">最近审计日志</div></div>
-          <table class="simple-tbl">
-            <thead><tr><th>时间</th><th>IP</th><th>用户</th><th>事件</th><th>详情</th></tr></thead>
-            <tbody id="admAuditBody"></tbody>
-          </table>
         </div>
       </div>
     </div>
 
-    <div class="statusbar">
-      <div><span class="dot-ok"></span>&nbsp; Vigil Share v2.0</div>
-      <div id="statusMsg">就绪</div>
+    <!-- View 3: Admin Panel -->
+    <div id="view-admin" class="view">
+      <div class="page-scroll">
+        <div class="page-inner">
+          <div class="kpi-row">
+            <div class="card kpi"><div class="muted">用户总数</div><div class="kpi-val" id="admUsersCnt">-</div></div>
+            <div class="card kpi"><div class="muted">文件总数</div><div class="kpi-val" id="admItemsCnt">-</div></div>
+            <div class="card kpi"><div class="muted">全站存储</div><div class="kpi-val" id="admStorage">-</div></div>
+          </div>
+
+          <div class="card card-pad">
+            <div style="font-weight:600;font-size:14px">创建新用户</div>
+            <form onsubmit="adminCreateUser(event)" style="display:flex;gap:8px;flex-wrap:wrap">
+              <input id="cuName" type="text" placeholder="用户名" required style="width:150px" />
+              <input id="cuPass" type="password" placeholder="初始密码 (≥8位)" minlength="8" required style="width:170px" />
+              <select id="cuRole" style="width:100px">
+                <option value="user">普通用户</option>
+                <option value="admin">管理员</option>
+              </select>
+              <input id="cuQuota" type="number" step="1" min="1" value="15" placeholder="配额 GB" style="width:100px" />
+              <button type="submit" class="btn btn-primary">创建账号</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="filter-bar">
+              <div style="font-weight:600;font-size:13.5px">用户管理</div>
+              <button class="btn btn-sm btn-ghost" onclick="loadAdmin()">刷新</button>
+            </div>
+            <table class="simple-tbl">
+              <thead><tr><th>用户名</th><th>角色</th><th>已用 / 配额</th><th>文件</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+              <tbody id="admUsersBody"></tbody>
+            </table>
+          </div>
+
+          <div class="card">
+            <div class="filter-bar"><div style="font-weight:600;font-size:13.5px">最近审计日志</div></div>
+            <table class="simple-tbl">
+              <thead><tr><th>时间</th><th>IP</th><th>用户</th><th>事件</th><th>详情</th></tr></thead>
+              <tbody id="admAuditBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-Window Drag Overlay -->
+  <div id="dropOverlay" class="drop-overlay">
+    <div class="drop-box">
+      <div style="font-size:28px;margin-bottom:6px">📤</div>
+      <div style="font-size:15px;font-weight:700" id="dropTargetLabel">松开鼠标上传文件</div>
+      <div class="muted" style="margin-top:4px">支持多文件并行上传，大文件不限体积</div>
+    </div>
+  </div>
+
+  <!-- Floating Upload Queue Tray -->
+  <div id="uploadTray" class="upload-tray">
+    <div class="tray-head">
+      <span id="trayTitle">上传队列</span>
+      <div style="display:flex;gap:4px">
+        <button class="btn btn-sm btn-ghost" onclick="clearDoneQueue()">清空已完成</button>
+        <button class="btn btn-sm btn-ghost" onclick="document.getElementById('uploadTray').classList.remove('open')">✕</button>
+      </div>
+    </div>
+    <div id="queue" class="tray-list"></div>
+  </div>
+
+  <!-- Paste Text Modal -->
+  <div id="pasteModal" class="modal-bg" onclick="if(event.target===this)closePasteModal()">
+    <div class="modal" style="max-width:520px">
+      <div style="font-weight:600;font-size:14.5px">粘贴文本 / 代码生成分享链接</div>
+      <input id="pasteName" type="text" placeholder="文件名（如 note.txt / config.json）" />
+      <textarea id="pasteBox" placeholder="在此粘贴文本或代码..."></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn" onclick="closePasteModal()">取消</button>
+        <button class="btn btn-primary" onclick="uploadText()">生成链接</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New / Rename Folder or Rename File Modal -->
+  <div id="promptModal" class="modal-bg" onclick="if(event.target===this)closePrompt()">
+    <div class="modal">
+      <div style="font-weight:600;font-size:14px" id="promptTitle">输入名称</div>
+      <input id="promptInput" type="text" onkeydown="if(event.key==='Enter'){event.preventDefault();submitPrompt();}" />
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn" onclick="closePrompt()">取消</button>
+        <button class="btn btn-primary" onclick="submitPrompt()">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Move To Folder Modal -->
+  <div id="moveModal" class="modal-bg" onclick="if(event.target===this)closeMoveModal()">
+    <div class="modal">
+      <div style="font-weight:600;font-size:14px" id="moveTitle">移动到文件夹</div>
+      <select id="moveTargetSelect" style="width:100%;height:34px"></select>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="btn" onclick="closeMoveModal()">取消</button>
+        <button class="btn btn-primary" onclick="submitMove()">移动</button>
+      </div>
     </div>
   </div>
 
@@ -505,7 +726,7 @@
       <div class="muted" id="confirmBody"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px">
         <button class="btn" onclick="closeConfirm()">取消</button>
-        <button class="btn btn-primary" id="confirmOkBtn">确认</button>
+        <button class="btn btn-danger-solid" id="confirmOkBtn">确认</button>
       </div>
     </div>
   </div>
@@ -527,11 +748,21 @@
 
 <script>
 let currentUser = null;
+let publicBaseUrl = '';
 let allItems = [];
-let kindFilter = 'all';
+let allFolders = [];
+// Navigation mode: 'folder' (uses currentFolderId: null=root or folder id) | 'recent' | 'fav' | 'video' | 'image' | 'text' | 'file'
+let navMode = 'folder';
+let currentFolderId = null;
 let gridMode = false;
+let selectedIds = new Set();
+let lastClickedId = null;
+let inspectedId = null;
 let confirmCb = null;
+let promptCb = null;
+let moveItemIds = [];
 let editingUserId = null;
+let draggedItemIds = [];
 
 // ===== Theme =====
 function applyTheme(t) {
@@ -550,23 +781,26 @@ function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
-  document.getElementById('statusMsg').textContent = msg;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
 }
 function copyText(text) {
-  navigator.clipboard.writeText(text).then(() => toast('已复制')).catch(() => {
+  navigator.clipboard.writeText(text).then(() => toast('已复制到剪贴板')).catch(() => {
     const ta = document.createElement('textarea');
     ta.value = text; document.body.appendChild(ta); ta.select();
     document.execCommand('copy'); ta.remove();
-    toast('已复制');
+    toast('已复制到剪贴板');
   });
 }
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function fmtSize(b) {
-  b = Number(b || 0);
+  b = Number(b) || 0;
   if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
   if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
-  return Math.max(1, Math.round(b / 1024)) + ' KB';
+  if (b >= 1024) return (b / 1024).toFixed(0) + ' KB';
+  return b + ' B';
 }
 function fmtDate(u) {
   if (!u) return '-';
@@ -574,294 +808,724 @@ function fmtDate(u) {
   const p = n => String(n).padStart(2, '0');
   return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
-function esc(s) {
-  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}
-
 function askConfirm(title, body, cb) {
+  confirmCb = cb;
   document.getElementById('confirmTitle').textContent = title;
   document.getElementById('confirmBody').textContent = body;
-  confirmCb = cb;
   document.getElementById('confirmModal').classList.add('open');
 }
 function closeConfirm() { document.getElementById('confirmModal').classList.remove('open'); confirmCb = null; }
 document.getElementById('confirmOkBtn').onclick = () => { const f = confirmCb; closeConfirm(); if (f) f(); };
 
-// ===== Auth =====
-function showLogin(msg) {
-  currentUser = null;
+function openPrompt(title, defaultVal, placeholder, cb) {
+  promptCb = cb;
+  document.getElementById('promptTitle').textContent = title;
+  const inp = document.getElementById('promptInput');
+  inp.value = defaultVal || '';
+  inp.placeholder = placeholder || '';
+  document.getElementById('promptModal').classList.add('open');
+  setTimeout(() => { inp.focus(); inp.select(); }, 30);
+}
+function closePrompt() { document.getElementById('promptModal').classList.remove('open'); promptCb = null; }
+function submitPrompt() {
+  const v = document.getElementById('promptInput').value.trim();
+  const f = promptCb;
+  if (!v) return toast('名称不能为空');
+  closePrompt();
+  if (f) f(v);
+}
+
+// ===== Auth & Boot =====
+function showLogin(err) {
   document.getElementById('appShell').classList.remove('active');
   document.getElementById('loginGate').classList.add('active');
-  const err = document.getElementById('loginErr');
-  if (msg) { err.textContent = msg; err.style.display = 'block'; } else { err.style.display = 'none'; }
-  setTimeout(() => document.getElementById('loginUser').focus(), 40);
-}
-function showApp() {
-  document.getElementById('loginGate').classList.remove('active');
-  document.getElementById('appShell').classList.add('active');
+  const el = document.getElementById('loginErr');
+  if (err) { el.textContent = err; el.style.display = 'block'; }
+  else { el.style.display = 'none'; }
 }
 
 async function boot() {
   try {
     const r = await fetch('/api/me');
     const me = await r.json();
-    if (!me.authenticated || !me.user) { showLogin(''); return; }
-    applyMe(me);
-    showApp();
-    loadItems();
+    if (!me.authenticated || !me.user) { showLogin(); return; }
+    enterApp(me);
   } catch {
     showLogin('无法连接服务器');
   }
 }
 
-function applyMe(me) {
-  currentUser = me.user;
-  document.getElementById('userChip').textContent = currentUser.username + (currentUser.role === 'admin' ? ' · Admin' : '');
-  const isAdmin = currentUser.role === 'admin';
-  document.getElementById('adminTabBtn').style.display = isAdmin ? 'inline-block' : 'none';
-  document.getElementById('adminAllToggle').style.display = isAdmin ? 'inline-flex' : 'none';
-  document.getElementById('uploadLimitHint').textContent = `单文件上限 ${me.max_upload_mb} MB`;
-  const used = currentUser.used_bytes || 0;
-  const quota = currentUser.quota_bytes || 1;
-  const pct = Math.min(100, Math.round((used / quota) * 100));
-  document.getElementById('quotaText').textContent = `${fmtSize(used)} / ${fmtSize(quota)}`;
-  document.getElementById('quotaBar').style.width = pct + '%';
-}
-
-async function openByShareCode() {
-  const inp = document.getElementById('guestCodeInput');
-  const err = document.getElementById('guestCodeErr');
-  const code = (inp.value || '').replace(/[^a-zA-Z]/g, '').toUpperCase();
-  err.style.display = 'none';
-  if (code.length < 4) {
-    err.textContent = '请输入正确的纯字母分享码';
-    err.style.display = 'block';
-    return;
-  }
-  try {
-    const r = await fetch('/api/code/' + encodeURIComponent(code));
-    if (!r.ok) {
-      err.textContent = (await r.text()) || '分享码不存在或已过期';
-      err.style.display = 'block';
-      return;
-    }
-    const data = await r.json();
-    location.href = data.path || ('/v/' + data.id);
-  } catch (e) {
-    err.textContent = '网络请求失败';
-    err.style.display = 'block';
-  }
-}
-
 async function submitLogin(e) {
   e.preventDefault();
-  const btn = document.getElementById('loginBtn');
-  const err = document.getElementById('loginErr');
-  err.style.display = 'none';
-  btn.disabled = true;
-  try {
-    const r = await fetch('/api/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: document.getElementById('loginUser').value.trim(),
-        password: document.getElementById('loginPass').value
-      })
-    });
-    if (r.ok) {
-      document.getElementById('loginPass').value = '';
-      await boot();
-      toast('登录成功');
-    } else {
-      err.textContent = (await r.text()) || '用户名或密码错误';
-      err.style.display = 'block';
-    }
-  } finally {
-    btn.disabled = false;
-  }
+  const r = await fetch('/api/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: document.getElementById('loginUser').value.trim(),
+      password: document.getElementById('loginPass').value
+    })
+  });
+  if (!r.ok) { showLogin((await r.text()) || '登录失败'); return; }
+  document.getElementById('loginPass').value = '';
+  const me = await (await fetch('/api/me')).json();
+  enterApp(me);
 }
 
 async function doLogout() {
   await fetch('/api/logout', { method: 'POST' });
-  allItems = [];
-  showLogin('已退出登录');
+  currentUser = null;
+  showLogin();
 }
 
-// ===== Views =====
+function enterApp(me) {
+  currentUser = me.user;
+  publicBaseUrl = (me.public_base_url || '').replace(/\/+$/, '');
+  document.getElementById('loginGate').classList.remove('active');
+  document.getElementById('appShell').classList.add('active');
+  const isAdmin = currentUser.role === 'admin';
+  document.getElementById('userChip').textContent = `${currentUser.username} · ${isAdmin ? 'Admin' : 'User'}`;
+  document.getElementById('adminTabBtn').style.display = isAdmin ? 'inline-block' : 'none';
+  document.getElementById('adminAllToggle').style.display = isAdmin ? 'inline-flex' : 'none';
+  document.getElementById('uploadLimitHint').textContent =
+    me.max_upload_mb > 0 ? `单文件上限 ${me.max_upload_mb} MB` : '单文件大小不限';
+  updateQuotaUI(currentUser);
+  refreshAll();
+}
+
+function updateQuotaUI(u) {
+  const used = u.used_bytes || 0;
+  const quota = u.quota_bytes || 1;
+  const pct = Math.min(100, Math.round((used / quota) * 100));
+  document.getElementById('quotaText').textContent = `${fmtSize(used)} / ${fmtSize(quota)}`;
+  document.getElementById('quotaFill').style.width = pct + '%';
+}
+
 function switchView(name, btn) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  btn.classList.add('active');
+  document.querySelectorAll('.nav-tab').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.getElementById('view-' + name).classList.add('active');
-  if (name === 'cloud') refreshAll();
   if (name === 'account') loadTokens();
   if (name === 'admin') loadAdmin();
 }
 
+// ===== Data Loading =====
 async function refreshAll() {
-  const r = await fetch('/api/me');
-  const me = await r.json();
-  if (!me.authenticated) { showLogin('会话已过期'); return; }
-  applyMe(me);
-  await loadItems();
+  const wantAll = document.getElementById('chkAllUsers')?.checked ? '?all=1' : '';
+  const [rMe, rItems, rFolders] = await Promise.all([
+    fetch('/api/me'),
+    fetch('/api/items' + wantAll),
+    fetch('/api/folders' + wantAll)
+  ]);
+  if (rItems.status === 401) { showLogin('会话已过期，请重新登录'); return; }
+  if (rMe.ok) {
+    const me = await rMe.json();
+    if (me.user) { currentUser = me.user; updateQuotaUI(currentUser); }
+  }
+  allItems = rItems.ok ? await rItems.json() : [];
+  allFolders = rFolders.ok ? await rFolders.json() : [];
+  // Prune selection to existing IDs
+  const existing = new Set(allItems.map(i => i.id));
+  for (const id of Array.from(selectedIds)) { if (!existing.has(id)) selectedIds.delete(id); }
+  if (inspectedId && !existing.has(inspectedId)) closeInspector();
+  updateSidebarCounts();
+  renderFolderTree();
+  renderExplorer();
+  if (inspectedId) renderInspector(inspectedId);
 }
 
-// ===== Cloud Items =====
-function setKindFilter(k, btn) {
-  kindFilter = k;
-  document.querySelectorAll('.fpill').forEach(p => p.classList.remove('active'));
-  btn.classList.add('active');
-  renderItems();
+function updateSidebarCounts() {
+  document.getElementById('cnt-root').textContent = allItems.filter(i => !i.folder_id).length;
+  document.getElementById('cnt-all').textContent = allItems.length;
+  document.getElementById('cnt-fav').textContent = allItems.filter(i => i.is_favorite).length;
+  document.getElementById('cnt-video').textContent = allItems.filter(i => i.kind === 'video').length;
+  document.getElementById('cnt-image').textContent = allItems.filter(i => i.kind === 'image').length;
+  document.getElementById('cnt-text').textContent = allItems.filter(i => i.kind === 'text').length;
+  document.getElementById('cnt-file').textContent = allItems.filter(i => i.kind === 'file').length;
 }
+
+// ===== Navigation & Folder Tree =====
+function setActiveSidebar() {
+  document.querySelectorAll('.fm-sidebar .sb-item').forEach(el => el.classList.remove('active'));
+  if (navMode === 'folder') {
+    if (currentFolderId === null) document.getElementById('nav-myfiles')?.classList.add('active');
+    else document.getElementById('sb-f-' + currentFolderId)?.classList.add('active');
+  } else {
+    document.getElementById('nav-' + navMode)?.classList.add('active');
+  }
+}
+function enterDriveRoot() { navMode = 'folder'; currentFolderId = null; clearSelection(); renderExplorer(); }
+function enterFolder(fid) { navMode = 'folder'; currentFolderId = fid; clearSelection(); renderExplorer(); }
+function enterSmartView(mode) { navMode = mode; currentFolderId = null; clearSelection(); renderExplorer(); }
+
+function renderFolderTree() {
+  const el = document.getElementById('folderTree');
+  if (!allFolders.length) {
+    el.innerHTML = `<div class="muted" style="padding:8px 10px;font-size:11.5px">暂无文件夹，点击 ＋ 新建或点下方一键归类</div>`;
+    return;
+  }
+  const byParent = new Map();
+  for (const f of allFolders) {
+    const k = f.parent_id || 0;
+    if (!byParent.has(k)) byParent.set(k, []);
+    byParent.get(k).push(f);
+  }
+  let html = '';
+  function walk(pid, depth) {
+    const list = byParent.get(pid) || [];
+    for (const f of list) {
+      const pad = 10 + depth * 14;
+      const active = navMode === 'folder' && currentFolderId === f.id ? ' active' : '';
+      const safeName = esc(f.name).replace(/'/g, "\\'");
+      html += `<div class="sb-item${active}" id="sb-f-${f.id}" style="padding-left:${pad}px"
+        onclick="enterFolder(${f.id})"
+        ondragover="onFolderDragOver(event, ${f.id})" ondragleave="onFolderDragLeave(event)" ondrop="onFolderDrop(event, ${f.id})">
+        <div class="sb-item-left"><span>📁</span><span class="sb-item-name" title="${esc(f.name)}">${esc(f.name)}</span></div>
+        <span class="sb-cnt sb-cnt-hide">${f.item_count}</span>
+        <div class="sb-folder-ops" onclick="event.stopPropagation()">
+          <button class="sb-icon-btn" title="重命名" onclick="renameFolder(${f.id}, '${safeName}')">✎</button>
+          <button class="sb-icon-btn" title="删除文件夹（保留文件）" onclick="confirmDeleteFolder(${f.id}, '${safeName}')">✕</button>
+        </div>
+      </div>`;
+      if (depth < 4) walk(f.id, depth + 1);
+    }
+  }
+  walk(0, 0);
+  el.innerHTML = html;
+}
+
+function renderBreadcrumbs() {
+  const el = document.getElementById('breadcrumbs');
+  const titles = { recent: '🕒 全部文件', fav: '★ 我的收藏', video: '🎬 视频录像', image: '🖼 图片', text: '📄 文本与代码', file: '📦 其他文件' };
+  if (navMode !== 'folder') {
+    el.innerHTML = `<span class="crumb current">${titles[navMode] || '文件'}</span>`;
+    return;
+  }
+  const chain = [];
+  let cur = currentFolderId;
+  const fMap = new Map(allFolders.map(f => [f.id, f]));
+  let guard = 0;
+  while (cur && fMap.has(cur) && guard++ < 16) {
+    const f = fMap.get(cur);
+    chain.unshift(f);
+    cur = f.parent_id;
+  }
+  let html = `<span class="crumb${chain.length ? '' : ' current'}" onclick="enterDriveRoot()">我的文件</span>`;
+  chain.forEach((f, idx) => {
+    const isLast = idx === chain.length - 1;
+    html += `<span class="crumb-sep">›</span><span class="crumb${isLast ? ' current' : ''}" ${isLast ? '' : `onclick="enterFolder(${f.id})"`}>${esc(f.name)}</span>`;
+  });
+  el.innerHTML = html;
+}
+
+// ===== Explorer Rendering =====
+function getVisibleEntries() {
+  const q = (document.getElementById('searchInput').value || '').trim().toLowerCase();
+  let folders = [];
+  let items = allItems.slice();
+
+  if (q) {
+    folders = allFolders.filter(f => f.name.toLowerCase().includes(q));
+    items = items.filter(i =>
+      i.filename.toLowerCase().includes(q) ||
+      i.title.toLowerCase().includes(q) ||
+      (i.share_code || '').toLowerCase().includes(q)
+    );
+  } else if (navMode === 'folder') {
+    folders = allFolders.filter(f => (f.parent_id || null) === currentFolderId);
+    items = items.filter(i => (i.folder_id || null) === currentFolderId);
+  } else if (navMode === 'fav') {
+    items = items.filter(i => i.is_favorite);
+  } else if (navMode !== 'recent') {
+    items = items.filter(i => i.kind === navMode);
+  }
+
+  const sort = document.getElementById('sortSelect').value;
+  items.sort((a, b) => {
+    if (sort === 'time_asc') return a.created_unix - b.created_unix;
+    if (sort === 'size_desc') return b.size_bytes - a.size_bytes;
+    if (sort === 'size_asc') return a.size_bytes - b.size_bytes;
+    if (sort === 'name_asc') return a.filename.localeCompare(b.filename, 'zh-CN');
+    return b.created_unix - a.created_unix;
+  });
+  return { folders, items };
+}
+
+function cycleSort(field) {
+  const sel = document.getElementById('sortSelect');
+  if (field === 'time') sel.value = sel.value === 'time_desc' ? 'time_asc' : 'time_desc';
+  if (field === 'size') sel.value = sel.value === 'size_desc' ? 'size_asc' : 'size_desc';
+  if (field === 'name') sel.value = 'name_asc';
+  renderExplorer();
+}
+
 function toggleLayout() {
   gridMode = !gridMode;
-  document.getElementById('layoutBtn').textContent = gridMode ? '列表视图' : '网格视图';
-  document.getElementById('tblHeader').style.display = gridMode ? 'none' : '';
-  renderItems();
+  document.getElementById('layoutBtn').textContent = gridMode ? '列表' : '网格';
+  renderExplorer();
 }
 
-async function loadItems() {
-  const all = currentUser && currentUser.role === 'admin' && document.getElementById('showAllUsers').checked;
-  const r = await fetch(all ? '/api/items?all=1' : '/api/items');
-  if (r.status === 401) { showLogin('会话已过期'); return; }
-  allItems = r.ok ? await r.json() : [];
-  renderItems();
+function toggleUploadOpts() {
+  document.getElementById('uploadOptsBar').classList.toggle('open');
 }
 
-function renderItems() {
-  const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
-  const list = allItems.filter(it => {
-    const kOk = kindFilter === 'all'
-      || (kindFilter === 'fav' && it.is_favorite)
-      || it.kind === kindFilter
-      || (kindFilter === 'file' && !['video','image','text'].includes(it.kind));
-    const qOk = !q || it.title.toLowerCase().includes(q) || it.filename.toLowerCase().includes(q) || (it.owner_name || '').toLowerCase().includes(q) || (it.share_code || '').toLowerCase().includes(q);
-    return kOk && qOk;
-  });
+function badgeLabel(it) {
+  if (it.kind === 'video') return 'VID';
+  if (it.kind === 'image') return 'IMG';
+  if (it.kind === 'text') return 'TXT';
+  return (it.ext || 'FILE').toUpperCase().slice(0, 4);
+}
 
-  const box = document.getElementById('itemsContainer');
-  if (!list.length) {
-    box.innerHTML = `<div style="padding:32px;text-align:center" class="muted">暂无文件</div>`;
+function renderExplorer() {
+  setActiveSidebar();
+  renderBreadcrumbs();
+  const { folders, items } = getVisibleEntries();
+  const container = document.getElementById('itemsContainer');
+  const tblHeader = document.getElementById('tblHeader');
+  tblHeader.style.display = (!gridMode && (folders.length || items.length)) ? 'grid' : 'none';
+
+  // Update Select All checkbox
+  const chkAll = document.getElementById('chkSelectAll');
+  if (chkAll) {
+    chkAll.checked = items.length > 0 && items.every(i => selectedIds.has(i.id));
+  }
+  updateBatchBar();
+
+  if (!folders.length && !items.length) {
+    container.className = '';
+    container.innerHTML = `<div class="empty-state">
+      <div style="font-size:34px;opacity:.6">📂</div>
+      <div style="font-size:14px;font-weight:600;color:var(--text-2)">此位置暂无文件</div>
+      <div class="muted">直接拖拽文件到页面任意位置，或点击左上角「上传文件」</div>
+      <div style="display:flex;gap:8px;margin-top:4px">
+        <button class="btn btn-primary" onclick="triggerUpload()">＋ 上传文件</button>
+        <button class="btn" onclick="openNewFolderModal()">📁 新建文件夹</button>
+      </div>
+    </div>`;
     return;
   }
 
   if (gridMode) {
-    box.innerHTML = `<div class="grid-list">${list.map(it => {
-      const url = location.origin + '/v/' + it.id;
-      const rawUrl = location.origin + '/raw/' + it.id + '.' + it.ext;
-      const thumb = (it.kind === 'image' && it.safe_inline && !it.has_password)
-        ? `<img src="${rawUrl}" loading="lazy" />`
-        : `<span>${esc(it.kind.toUpperCase())}</span>`;
-      const badges = (it.has_password ? ' 🔒' : '') + (it.burn_after_read ? ' 🔥' : '');
-      const codePill = it.share_code
-        ? `<span style="display:inline-flex;align-items:center;gap:2px;flex-shrink:0"><button class="pill" style="cursor:pointer;font-family:Consolas,monospace;letter-spacing:1px;border:none" title="点击复制字母分享码" onclick="copyText('${esc(it.share_code)}')">${esc(it.share_code)}</button><button class="btn btn-ghost" style="padding:0 4px;height:20px;font-size:11px" title="关闭字母分享码" onclick="revokeShareCode('${it.id}')">×</button></span>`
-        : `<button class="btn btn-ghost" style="padding:1px 6px;height:22px;font-size:11px;flex-shrink:0" title="为此文件生成字母分享码" onclick="enableShareCode('${it.id}')">字母码</button>`;
-      return `<div class="g-card">
-        <a href="${url}" target="_blank" class="g-thumb" style="text-decoration:none">${thumb}</a>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
-          <a class="title-link" href="${url}" target="_blank" style="min-width:0">${esc(it.title)}${badges}</a>
-          ${codePill}
-        </div>
-        <div class="muted">${fmtSize(it.size_bytes)} · ${it.views} 次 · ${fmtDate(it.created_unix)}</div>
-        <div style="display:flex;justify-content:space-between;gap:4px">
-          <button class="btn btn-ghost ${it.is_favorite ? 'btn-fav' : ''}" onclick="toggleFav('${it.id}')">${it.is_favorite ? '★' : '☆'}</button>
-          <div style="display:flex;gap:4px">
-            <button class="btn btn-ghost" onclick="copyText('${url}')">复制</button>
-            <button class="btn btn-ghost" onclick="openQr('${url}', '${esc(it.title).replace(/'/g,"\\'")}')">码</button>
-            <button class="btn btn-ghost btn-danger" ${it.is_favorite ? 'disabled title="已收藏受保护"' : ''} onclick="confirmDelItem('${it.id}', '${esc(it.title).replace(/'/g,"\\'")}')">删</button>
-          </div>
-        </div>
+    container.className = 'fm-grid';
+    let html = folders.map(f => {
+      const safeName = esc(f.name).replace(/'/g, "\\'");
+      return `<div class="g-card" onclick="enterFolder(${f.id})"
+        ondragover="onFolderDragOver(event, ${f.id})" ondragleave="onFolderDragLeave(event)" ondrop="onFolderDrop(event, ${f.id})">
+        <div class="g-thumb"><span style="font-size:40px">📁</span></div>
+        <div class="g-title" title="${esc(f.name)}">${esc(f.name)}</div>
+        <div class="g-meta"><span>${f.item_count} 项</span><span>${fmtSize(f.total_bytes)}</span></div>
       </div>`;
-    }).join('')}</div>`;
+    }).join('');
+    html += items.map(it => {
+      const sel = selectedIds.has(it.id);
+      const thumb = it.kind === 'image' && it.safe_inline
+        ? `<img src="/raw/${it.id}.${esc(it.ext)}" loading="lazy" />`
+        : `<span class="f-badge ${it.kind}" style="width:46px;height:46px;font-size:13px">${badgeLabel(it)}</span>`;
+      return `<div class="g-card${sel ? ' selected' : ''}" draggable="true"
+        ondragstart="onItemDragStart(event, '${it.id}')" onclick="onRowClick(event, '${it.id}')">
+        <input type="checkbox" class="g-check" ${sel ? 'checked' : ''} onclick="event.stopPropagation(); toggleSelect('${it.id}', event)" />
+        <div class="g-thumb">${thumb}</div>
+        <div class="g-title" title="${esc(it.filename)}">${it.is_favorite ? '★ ' : ''}${esc(it.title)}</div>
+        <div class="g-meta"><span>${fmtSize(it.size_bytes)}</span><span>${fmtDate(it.created_unix)}</span></div>
+      </div>`;
+    }).join('');
+    container.innerHTML = html;
     return;
   }
 
-  const showOwner = currentUser && currentUser.role === 'admin' && document.getElementById('showAllUsers').checked;
-  box.innerHTML = list.map(it => {
-    const url = location.origin + '/v/' + it.id;
-    const dlUrl = location.origin + '/raw/' + it.id + '.' + it.ext + '?dl=1';
-    const badges = (it.has_password ? ' 🔒' : '') + (it.burn_after_read ? ' 🔥' : '');
-    const ownerTag = showOwner ? `<span class="muted" style="margin-left:6px">@${esc(it.owner_name)}</span>` : '';
-    const codeTag = it.share_code
-      ? `<span style="display:inline-flex;align-items:center;gap:2px;margin-left:8px;flex-shrink:0"><button class="pill" style="cursor:pointer;font-family:Consolas,monospace;letter-spacing:1px;border:none" title="点击复制字母分享码" onclick="copyText('${esc(it.share_code)}')">${esc(it.share_code)}</button><button class="btn btn-ghost" style="padding:0 4px;height:20px;font-size:11px" title="关闭字母分享码" onclick="revokeShareCode('${it.id}')">×</button></span>`
-      : '';
-    const codeActionBtn = it.share_code
-      ? ''
-      : `<button class="btn btn-ghost" onclick="enableShareCode('${it.id}')">字母码</button>`;
-    return `<div class="tbl-row">
-      <div><button class="btn btn-ghost ${it.is_favorite ? 'btn-fav' : ''}" style="padding:0 6px" onclick="toggleFav('${it.id}')" title="收藏保护">${it.is_favorite ? '★' : '☆'}</button></div>
-      <div class="hide-sm"><span class="pill">${esc(it.kind)}</span></div>
-      <div style="min-width:0;display:flex;align-items:center"><a class="title-link" href="${url}" target="_blank">${esc(it.title)}${badges}</a>${codeTag}${ownerTag}</div>
-      <div class="muted hide-sm">${fmtSize(it.size_bytes)}</div>
-      <div class="muted hide-sm">${it.views}</div>
-      <div class="muted hide-sm">${fmtDate(it.created_unix)}</div>
-      <div class="row-actions">
-        ${codeActionBtn}
-        <button class="btn btn-ghost" onclick="copyText('${url}')">复制</button>
-        <button class="btn btn-ghost" onclick="openQr('${url}', '${esc(it.title).replace(/'/g,"\\'")}')">二维码</button>
-        <a class="btn btn-ghost hide-sm" href="${dlUrl}" download="${esc(it.filename)}">下载</a>
-        <button class="btn btn-ghost btn-danger" ${it.is_favorite ? 'disabled title="取消收藏后可删"' : ''} onclick="confirmDelItem('${it.id}', '${esc(it.title).replace(/'/g,"\\'")}')">删除</button>
+  container.className = '';
+  let html = folders.map(f => {
+    const safeName = esc(f.name).replace(/'/g, "\\'");
+    return `<div class="fm-row" onclick="enterFolder(${f.id})"
+      ondragover="onFolderDragOver(event, ${f.id})" ondragleave="onFolderDragLeave(event)" ondrop="onFolderDrop(event, ${f.id})">
+      <div></div>
+      <div></div>
+      <div class="name-cell">
+        <span class="f-badge folder">📁</span>
+        <span class="fname" title="${esc(f.name)}">${esc(f.name)}</span>
+        <span class="pill">${f.item_count} 项</span>
+      </div>
+      <div class="muted">${fmtSize(f.total_bytes)}</div>
+      <div class="muted col-views">-</div>
+      <div class="muted col-time">${fmtDate(f.created_unix)}</div>
+      <div class="row-ops" onclick="event.stopPropagation()">
+        <button class="row-op" onclick="renameFolder(${f.id}, '${safeName}')">重命名</button>
+        <button class="row-op danger" onclick="confirmDeleteFolder(${f.id}, '${safeName}')">删除</button>
       </div>
     </div>`;
   }).join('');
+
+  html += items.map(it => {
+    const sel = selectedIds.has(it.id);
+    const shareUrl = `${publicBaseUrl || location.origin}/v/${it.id}`;
+    const rawUrl = `/raw/${it.id}.${encodeURIComponent(it.ext)}?download=1`;
+    const safeTitle = esc(it.title).replace(/'/g, "\\'");
+    const codeTag = it.share_code ? `<span class="pill" style="color:var(--accent)">${esc(it.share_code)}</span>` : '';
+    const pwTag = it.has_password ? `<span class="pill">🔒</span>` : '';
+    return `<div class="fm-row${sel ? ' selected' : ''}" draggable="true"
+      ondragstart="onItemDragStart(event, '${it.id}')" onclick="onRowClick(event, '${it.id}')">
+      <div onclick="event.stopPropagation()"><input type="checkbox" ${sel ? 'checked' : ''} onclick="toggleSelect('${it.id}', event)" /></div>
+      <div onclick="event.stopPropagation()"><button class="star-btn ${it.is_favorite ? 'on' : ''}" onclick="toggleFav('${it.id}')">${it.is_favorite ? '★' : '☆'}</button></div>
+      <div class="name-cell">
+        <span class="f-badge ${it.kind}">${badgeLabel(it)}</span>
+        <span class="fname" title="${esc(it.filename)}">${esc(it.title)}</span>
+        ${codeTag}${pwTag}
+      </div>
+      <div class="muted">${fmtSize(it.size_bytes)}</div>
+      <div class="muted col-views">${it.views}</div>
+      <div class="muted col-time">${fmtDate(it.created_unix)}</div>
+      <div class="row-ops" onclick="event.stopPropagation()">
+        <button class="row-op" onclick="copyText('${shareUrl}')">复制</button>
+        <button class="row-op" onclick="renameItem('${it.id}', '${safeTitle}')">改名</button>
+        <button class="row-op" onclick="openMoveModal(['${it.id}'])">移动</button>
+        <a class="row-op" style="text-decoration:none;display:inline-flex;align-items:center" href="${rawUrl}" download>下载</a>
+        <button class="row-op danger" onclick="confirmDeleteItem('${it.id}', '${safeTitle}')">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  container.innerHTML = html;
 }
 
-async function enableShareCode(id) {
-  const r = await fetch(`/api/items/${id}/code`, { method: 'POST' });
-  if (!r.ok) { toast((await r.text()) || '生成分享码失败'); return; }
-  const data = await r.json();
-  if (data.code) {
-    try { await navigator.clipboard.writeText(data.code); } catch (_) {}
-    toast(`已生成并复制分享码：${data.code}`);
+// ===== Selection & Batch Operations =====
+function toggleSelect(id, ev) {
+  const { items } = getVisibleEntries();
+  if (ev && ev.shiftKey && lastClickedId) {
+    const ids = items.map(i => i.id);
+    const a = ids.indexOf(lastClickedId), b = ids.indexOf(id);
+    if (a !== -1 && b !== -1) {
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      for (let i = lo; i <= hi; i++) selectedIds.add(ids[i]);
+      lastClickedId = id;
+      renderExplorer();
+      return;
+    }
   }
-  loadItems();
+  if (selectedIds.has(id)) selectedIds.delete(id);
+  else selectedIds.add(id);
+  lastClickedId = id;
+  renderExplorer();
 }
 
-async function revokeShareCode(id) {
-  const r = await fetch(`/api/items/${id}/code`, { method: 'DELETE' });
-  if (!r.ok) { toast((await r.text()) || '关闭分享码失败'); return; }
-  toast('已关闭该文件的字母分享码');
-  loadItems();
+function toggleSelectAll(checked) {
+  const { items } = getVisibleEntries();
+  if (checked) items.forEach(i => selectedIds.add(i.id));
+  else items.forEach(i => selectedIds.delete(i.id));
+  renderExplorer();
+}
+
+function clearSelection() {
+  selectedIds.clear();
+  lastClickedId = null;
+  updateBatchBar();
+}
+
+function updateBatchBar() {
+  const bar = document.getElementById('batchBar');
+  const n = selectedIds.size;
+  if (!n) { bar.classList.remove('open'); return; }
+  bar.classList.add('open');
+  let total = 0;
+  for (const it of allItems) { if (selectedIds.has(it.id)) total += it.size_bytes; }
+  document.getElementById('batchCountText').textContent = `已选中 ${n} 个文件`;
+  document.getElementById('batchSizeText').textContent = `共 ${fmtSize(total)}`;
+}
+
+async function batchAction(action, folderId) {
+  const ids = Array.from(selectedIds);
+  if (!ids.length) return;
+  const r = await fetch('/api/items/batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids, action, folder_id: folderId === undefined ? null : folderId })
+  });
+  if (!r.ok) return toast((await r.text()) || '操作失败');
+  const res = await r.json();
+  clearSelection();
+  if (action === 'delete') {
+    const extra = res.skipped_favorites ? `（跳过 ${res.skipped_favorites} 个已收藏文件）` : '';
+    toast(`已删除 ${res.affected} 个文件${extra}`);
+  } else if (action === 'favorite') toast(`已收藏 ${res.affected} 个文件`);
+  else if (action === 'unfavorite') toast(`已取消收藏 ${res.affected} 个文件`);
+  else if (action === 'move') toast(`已移动 ${res.affected} 个文件`);
+  refreshAll();
+}
+
+function confirmBatchDelete() {
+  const n = selectedIds.size;
+  if (!n) return;
+  askConfirm('批量删除文件', `确定永久删除选中的 ${n} 个文件？（已收藏的文件会自动跳过保护）`, () => batchAction('delete'));
+}
+
+// ===== Drag & Drop (Move files into folders OR upload from OS) =====
+function onItemDragStart(e, id) {
+  draggedItemIds = selectedIds.has(id) ? Array.from(selectedIds) : [id];
+  e.dataTransfer.setData('text/vigil-items', JSON.stringify(draggedItemIds));
+  e.dataTransfer.effectAllowed = 'move';
+}
+function onFolderDragOver(e, fid) {
+  if (!draggedItemIds.length) return;
+  e.preventDefault();
+  e.currentTarget.classList.add('drag-over');
+}
+function onFolderDragLeave(e) {
+  e.currentTarget.classList.remove('drag-over');
+}
+async function onFolderDrop(e, fid) {
+  e.currentTarget.classList.remove('drag-over');
+  if (!draggedItemIds.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const ids = draggedItemIds.slice();
+  draggedItemIds = [];
+  const r = await fetch('/api/items/batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids, action: 'move', folder_id: fid })
+  });
+  if (r.ok) {
+    clearSelection();
+    toast(`已移动 ${ids.length} 个文件`);
+    refreshAll();
+  } else {
+    toast((await r.text()) || '移动失败');
+  }
+}
+
+// ===== Right Inspector & Quick Preview =====
+function onRowClick(ev, id) {
+  if (ev.ctrlKey || ev.metaKey || ev.shiftKey) { toggleSelect(id, ev); return; }
+  inspectedId = id;
+  renderInspector(id);
+}
+
+function closeInspector() {
+  inspectedId = null;
+  const el = document.getElementById('fmInspector');
+  el.classList.remove('open');
+  document.getElementById('insBody').innerHTML = '';
+}
+
+function renderInspector(id) {
+  const it = allItems.find(x => x.id === id);
+  if (!it) { closeInspector(); return; }
+  const panel = document.getElementById('fmInspector');
+  panel.classList.add('open');
+  document.getElementById('insTitle').textContent = it.title;
+  const shareUrl = `${publicBaseUrl || location.origin}/v/${it.id}`;
+  const rawUrl = `/raw/${it.id}.${encodeURIComponent(it.ext)}`;
+  const dlUrl = `${rawUrl}?download=1`;
+  const safeTitle = esc(it.title).replace(/'/g, "\\'");
+  const folderName = it.folder_id ? (allFolders.find(f => f.id === it.folder_id)?.name || '文件夹') : '我的文件 (根目录)';
+
+  let previewHtml = `<span style="font-size:32px">${it.kind === 'text' ? '📄' : '📦'}</span>`;
+  if (it.kind === 'video') {
+    previewHtml = `<video src="${rawUrl}" controls preload="metadata"></video>`;
+  } else if (it.kind === 'image' && it.safe_inline) {
+    previewHtml = `<img src="${rawUrl}" />`;
+  }
+
+  document.getElementById('insBody').innerHTML = `
+    <div class="ins-preview">${previewHtml}</div>
+    <div class="ins-actions">
+      <button class="btn btn-primary" onclick="copyText('${shareUrl}')">复制分享链接</button>
+      <a class="btn" style="text-decoration:none" href="${dlUrl}" download>下载原文件</a>
+      <button class="btn" onclick="openShareCode('${it.id}', '${esc(it.share_code || '')}')">${it.share_code ? '字母码: ' + esc(it.share_code) : '生成 6 位字母码'}</button>
+      <button class="btn" onclick="openQr('${shareUrl}', '${safeTitle}')">生成二维码</button>
+      <button class="btn" onclick="renameItem('${it.id}', '${safeTitle}')">重命名</button>
+      <button class="btn" onclick="openMoveModal(['${it.id}'])">移动到文件夹</button>
+      <button class="btn" onclick="toggleFav('${it.id}')">${it.is_favorite ? '★ 已收藏' : '☆ 加入收藏'}</button>
+      <a class="btn" style="text-decoration:none" href="${shareUrl}" target="_blank">打开分享页</a>
+    </div>
+    <div class="ins-kv">
+      <div class="ins-k">文件名</div><div class="ins-v">${esc(it.filename)}</div>
+      <div class="ins-k">所在目录</div><div class="ins-v">${esc(folderName)}</div>
+      <div class="ins-k">大小</div><div class="ins-v">${fmtSize(it.size_bytes)}</div>
+      <div class="ins-k">上传时间</div><div class="ins-v">${fmtDate(it.created_unix)}</div>
+      <div class="ins-k">浏览次数</div><div class="ins-v">${it.views}</div>
+      <div class="ins-k">分享链接</div><div class="ins-v"><a href="${shareUrl}" target="_blank" style="color:var(--accent)">${shareUrl}</a></div>
+    </div>
+    <div style="margin-top:auto;padding-top:10px;border-top:1px solid var(--border)">
+      <button class="btn btn-danger" style="width:100%" onclick="confirmDeleteItem('${it.id}', '${safeTitle}')">🗑 删除此文件</button>
+    </div>
+  `;
+}
+
+// ===== Folder & Item CRUD =====
+function openNewFolderModal() {
+  const parentId = navMode === 'folder' ? currentFolderId : null;
+  openPrompt('新建文件夹', '', '输入文件夹名称（如 游戏高光 / 系统镜像）', async name => {
+    const r = await fetch('/api/folders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, parent_id: parentId })
+    });
+    if (r.ok) { toast(`已创建文件夹「${name}」`); refreshAll(); }
+    else toast((await r.text()) || '创建失败');
+  });
+}
+
+function renameFolder(fid, curName) {
+  openPrompt('重命名文件夹', curName, '新文件夹名称', async name => {
+    const r = await fetch(`/api/folders/${fid}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    if (r.ok) { toast('已重命名'); refreshAll(); }
+    else toast((await r.text()) || '重命名失败');
+  });
+}
+
+function confirmDeleteFolder(fid, name) {
+  askConfirm('删除文件夹', `确定删除文件夹「${name}」？其中的文件不会被删除，会自动移回上一级目录。`, async () => {
+    const r = await fetch(`/api/folders/${fid}`, { method: 'DELETE' });
+    if (r.ok) {
+      if (currentFolderId === fid) currentFolderId = null;
+      toast('已删除文件夹（文件已保留）');
+      refreshAll();
+    } else toast((await r.text()) || '删除失败');
+  });
+}
+
+function renameItem(id, curTitle) {
+  openPrompt('重命名文件', curTitle, '输入新名称', async title => {
+    const r = await fetch(`/api/items/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title })
+    });
+    if (r.ok) { toast('已重命名'); refreshAll(); }
+    else toast((await r.text()) || '重命名失败');
+  });
+}
+
+function openMoveModal(ids) {
+  moveItemIds = ids;
+  document.getElementById('moveTitle').textContent = `移动 ${ids.length} 个文件到`;
+  const sel = document.getElementById('moveTargetSelect');
+  let opts = `<option value="">🗂 我的文件（根目录）</option>`;
+  for (const f of allFolders) {
+    opts += `<option value="${f.id}">📁 ${esc(f.name)} (${f.item_count})</option>`;
+  }
+  sel.innerHTML = opts;
+  document.getElementById('moveModal').classList.add('open');
+}
+function closeMoveModal() { document.getElementById('moveModal').classList.remove('open'); moveItemIds = []; }
+async function submitMove() {
+  const val = document.getElementById('moveTargetSelect').value;
+  const fid = val ? Number(val) : null;
+  const ids = moveItemIds.slice();
+  closeMoveModal();
+  const r = await fetch('/api/items/batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids, action: 'move', folder_id: fid })
+  });
+  if (r.ok) { clearSelection(); toast(`已移动 ${ids.length} 个文件`); refreshAll(); }
+  else toast((await r.text()) || '移动失败');
+}
+
+async function autoOrganizeGames() {
+  const r = await fetch('/api/folders/auto-organize', { method: 'POST' });
+  if (!r.ok) return toast((await r.text()) || '自动整理失败');
+  const res = await r.json();
+  if (res.moved === 0) toast('根目录没有待归类的游戏录像');
+  else toast(`已自动归类 ${res.moved} 个游戏录像（新建 ${res.created_folders} 个游戏文件夹）`);
+  refreshAll();
 }
 
 async function toggleFav(id) {
   const r = await fetch(`/api/items/${id}/favorite`, { method: 'POST' });
-  if (!r.ok) { toast(await r.text()); return; }
-  const data = await r.json();
-  toast(data.is_favorite ? '已加入收藏保护' : '已取消收藏');
-  loadItems();
+  if (r.ok) {
+    const d = await r.json();
+    toast(d.is_favorite ? '已加入收藏保护' : '已取消收藏');
+    refreshAll();
+  }
 }
 
-function confirmDelItem(id, title) {
-  askConfirm('删除文件', `确定永久删除「${title}」？此操作不可恢复。`, async () => {
+async function openShareCode(id, existing) {
+  if (existing) {
+    copyText(`${publicBaseUrl || location.origin}/c/${existing}`);
+    toast(`已复制字母码链接：${existing}`);
+    return;
+  }
+  const r = await fetch(`/api/items/${id}/code`, { method: 'POST' });
+  if (r.ok) {
+    const d = await r.json();
+    copyText(d.code_url);
+    toast(`已生成字母码 ${d.code} 并复制链接`);
+    refreshAll();
+  } else toast((await r.text()) || '生成失败');
+}
+
+function confirmDeleteItem(id, title) {
+  askConfirm('删除文件', `确定永久删除「${title}」？`, async () => {
     const r = await fetch(`/api/items/${id}`, { method: 'DELETE' });
-    if (r.ok) { toast('已删除'); refreshAll(); }
-    else { toast((await r.text()) || '删除失败'); }
+    if (r.ok) {
+      selectedIds.delete(id);
+      if (inspectedId === id) closeInspector();
+      toast('已删除');
+      refreshAll();
+    } else toast((await r.text()) || '删除失败');
   });
 }
 
-// ===== Upload =====
-const dropzone = document.getElementById('dropzone');
-dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('over'); });
-dropzone.addEventListener('dragleave', () => dropzone.classList.remove('over'));
-dropzone.addEventListener('drop', e => { e.preventDefault(); dropzone.classList.remove('over'); enqueueFiles(e.dataTransfer.files); });
+// ===== Upload (Click, Full-Window Drag, Paste) =====
+function triggerUpload() { document.getElementById('fileInput').click(); }
+function openPasteModal() { document.getElementById('pasteModal').classList.add('open'); setTimeout(() => document.getElementById('pasteBox').focus(), 30); }
+function closePasteModal() { document.getElementById('pasteModal').classList.remove('open'); }
+function clearDoneQueue() {
+  document.querySelectorAll('#queue .q-item[data-done="1"]').forEach(el => el.remove());
+  if (!document.getElementById('queue').children.length) document.getElementById('uploadTray').classList.remove('open');
+}
+
+let dragDepth = 0;
+window.addEventListener('dragenter', e => {
+  if (!currentUser || draggedItemIds.length) return;
+  if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+  e.preventDefault();
+  dragDepth++;
+  const fname = (navMode === 'folder' && currentFolderId)
+    ? (allFolders.find(f => f.id === currentFolderId)?.name || '当前文件夹')
+    : '我的文件（根目录）';
+  document.getElementById('dropTargetLabel').textContent = `松开鼠标上传到：${fname}`;
+  document.getElementById('dropOverlay').classList.add('show');
+});
+window.addEventListener('dragover', e => {
+  if (dragDepth > 0) e.preventDefault();
+});
+window.addEventListener('dragleave', () => {
+  if (dragDepth > 0) {
+    dragDepth--;
+    if (dragDepth === 0) document.getElementById('dropOverlay').classList.remove('show');
+  }
+});
+window.addEventListener('drop', e => {
+  if (dragDepth > 0) {
+    e.preventDefault();
+    dragDepth = 0;
+    document.getElementById('dropOverlay').classList.remove('show');
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      enqueueFiles(e.dataTransfer.files);
+    }
+  }
+});
 
 window.addEventListener('paste', e => {
   if (!currentUser) return;
-  if (document.activeElement && ['TEXTAREA','INPUT'].includes(document.activeElement.tagName)) return;
-  const items = e.clipboardData && e.clipboardData.items;
-  if (!items) return;
-  const files = [];
+  if (document.activeElement && ['TEXTAREA', 'INPUT'].includes(document.activeElement.tagName)) return;
+  const items = e.clipboardData?.items || [];
   for (const it of items) {
-    if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); }
+    if (it.kind === 'file') {
+      const f = it.getAsFile();
+      if (f) uploadBlob(f, f.name || `paste_${Date.now()}.png`, f.type || 'image/png');
+    }
   }
-  if (files.length) { enqueueFiles(files); return; }
-  const txt = e.clipboardData.getData('text');
-  if (txt && txt.trim()) { document.getElementById('pasteBox').value = txt; uploadText(); }
 });
 
 function enqueueFiles(list) {
-  for (const f of list) uploadBlob(f, f.name || 'clipboard.png', f.type || 'application/octet-stream');
+  for (const f of list) uploadBlob(f, f.name || 'file.bin', f.type || 'application/octet-stream');
 }
 
 function uploadText() {
@@ -869,15 +1533,18 @@ function uploadText() {
   if (!txt.trim()) return toast('请先输入文本');
   let name = document.getElementById('pasteName').value.trim() || 'note.txt';
   if (!name.includes('.')) name += '.txt';
+  closePasteModal();
   uploadBlob(new Blob([txt], { type: 'text/plain; charset=utf-8' }), name, 'text/plain; charset=utf-8');
   document.getElementById('pasteBox').value = '';
 }
 
 function uploadBlob(blob, filename, mime) {
+  const tray = document.getElementById('uploadTray');
+  tray.classList.add('open');
   const qEl = document.getElementById('queue');
   const row = document.createElement('div');
   row.className = 'q-item';
-  row.innerHTML = `<div class="q-top"><strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(filename)}</strong><span class="muted q-stat">准备中...</span></div><div class="q-bar"><div style="width:4%"></div></div>`;
+  row.innerHTML = `<div class="q-top"><strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:210px">${esc(filename)}</strong><span class="muted q-stat">准备中...</span></div><div class="q-bar"><div style="width:3%"></div></div>`;
   qEl.prepend(row);
   const stat = row.querySelector('.q-stat');
   const bar = row.querySelector('.q-bar > div');
@@ -888,6 +1555,9 @@ function uploadBlob(blob, filename, mime) {
   xhr.setRequestHeader('x-filename', encodeURIComponent(filename));
   xhr.setRequestHeader('x-title', encodeURIComponent(filename));
   xhr.setRequestHeader('x-expire-hours', document.getElementById('expireHours').value);
+  if (navMode === 'folder' && currentFolderId) {
+    xhr.setRequestHeader('x-folder-id', String(currentFolderId));
+  }
   const pw = document.getElementById('pw').value.trim();
   if (pw) xhr.setRequestHeader('x-password', encodeURIComponent(pw));
   if (document.getElementById('burn').checked) xhr.setRequestHeader('x-burn', '1');
@@ -902,13 +1572,12 @@ function uploadBlob(blob, filename, mime) {
     stat.textContent = `${pct}% · ${(e.loaded / 1048576 / sec).toFixed(1)} MB/s`;
   };
   xhr.onload = () => {
+    row.setAttribute('data-done', '1');
     if (xhr.status >= 200 && xhr.status < 300) {
       const data = JSON.parse(xhr.responseText);
       bar.style.width = '100%';
       bar.style.background = 'var(--ok)';
-      stat.innerHTML = `<a href="${data.url}" target="_blank" style="color:var(--accent);font-weight:600;text-decoration:none;margin-right:6px">${data.url}</a>
-        <button class="btn" style="height:22px;padding:0 7px" onclick="copyText('${data.url}')">复制</button>
-        <button class="btn" style="height:22px;padding:0 7px" onclick="openQr('${data.url}', '${esc(filename).replace(/'/g,"\\'")}')">二维码</button>`;
+      stat.innerHTML = `<button class="btn btn-sm" style="height:20px;padding:0 6px" onclick="copyText('${data.url}')">复制链接</button>`;
       copyText(data.url);
       refreshAll();
     } else {
@@ -917,7 +1586,7 @@ function uploadBlob(blob, filename, mime) {
       if (xhr.status === 401) showLogin('会话已过期');
     }
   };
-  xhr.onerror = () => { bar.style.background = 'var(--danger)'; stat.textContent = '网络错误'; };
+  xhr.onerror = () => { row.setAttribute('data-done', '1'); bar.style.background = 'var(--danger)'; stat.textContent = '网络错误'; };
   xhr.send(blob);
 }
 
@@ -937,9 +1606,7 @@ async function submitChangePass(e) {
     document.getElementById('newPass').value = '';
     document.getElementById('newPass2').value = '';
     toast('密码已更新，其余设备会话已注销');
-  } else {
-    toast((await r.text()) || '修改失败');
-  }
+  } else toast((await r.text()) || '修改失败');
 }
 
 async function loadTokens() {
@@ -956,7 +1623,7 @@ async function loadTokens() {
     <td><span class="pill">${esc(t.prefix)}...</span></td>
     <td class="muted">${fmtDate(t.created_unix)}</td>
     <td class="muted">${t.last_used_unix ? fmtDate(t.last_used_unix) : '未使用'}</td>
-    <td style="text-align:right"><button class="btn btn-ghost btn-danger" onclick="revokeToken(${t.id}, '${esc(t.name).replace(/'/g,"\\'")}')">吊销</button></td>
+    <td style="text-align:right"><button class="btn btn-sm btn-ghost btn-danger" onclick="revokeToken(${t.id}, '${esc(t.name).replace(/'/g,"\\'")}')">吊销</button></td>
   </tr>`).join('');
 }
 
@@ -1003,9 +1670,9 @@ async function loadAdmin() {
       <td class="muted">${u.item_count}</td>
       <td>${u.disabled ? '<span style="color:var(--danger)">已禁用</span>' : '<span style="color:var(--ok)">正常</span>'}</td>
       <td style="text-align:right">
-        <button class="btn btn-ghost" onclick="openEditUser(${u.id}, '${esc(u.username)}', ${qGb})">编辑</button>
-        ${isSelf ? '' : `<button class="btn btn-ghost" onclick="toggleDisableUser(${u.id}, ${!u.disabled})">${u.disabled ? '启用' : '禁用'}</button>
-        <button class="btn btn-ghost btn-danger" onclick="confirmDelUser(${u.id}, '${esc(u.username)}')">删除</button>`}
+        <button class="btn btn-sm btn-ghost" onclick="openEditUser(${u.id}, '${esc(u.username)}', ${qGb})">编辑</button>
+        ${isSelf ? '' : `<button class="btn btn-sm btn-ghost" onclick="toggleDisableUser(${u.id}, ${!u.disabled})">${u.disabled ? '启用' : '禁用'}</button>
+        <button class="btn btn-sm btn-ghost btn-danger" onclick="confirmDelUser(${u.id}, '${esc(u.username)}')">删除</button>`}
       </td>
     </tr>`;
   }).join('');
@@ -1036,9 +1703,7 @@ async function adminCreateUser(e) {
     document.getElementById('cuPass').value = '';
     toast('已创建用户');
     loadAdmin();
-  } else {
-    toast((await r.text()) || '创建失败');
-  }
+  } else toast((await r.text()) || '创建失败');
 }
 
 function openEditUser(id, username, quotaGb) {
@@ -1061,7 +1726,7 @@ async function submitEditUser() {
     body: JSON.stringify(payload)
   });
   if (r.ok) { closeEditUser(); toast('已更新'); loadAdmin(); }
-  else { toast((await r.text()) || '更新失败'); }
+  else toast((await r.text()) || '更新失败');
 }
 
 async function toggleDisableUser(id, disabled) {
@@ -1071,14 +1736,14 @@ async function toggleDisableUser(id, disabled) {
     body: JSON.stringify({ disabled })
   });
   if (r.ok) { toast(disabled ? '已禁用' : '已启用'); loadAdmin(); }
-  else { toast((await r.text()) || '操作失败'); }
+  else toast((await r.text()) || '操作失败');
 }
 
 function confirmDelUser(id, username) {
   askConfirm('删除用户', `确定删除用户「${username}」及其全部云盘文件？`, async () => {
     const r = await fetch(`/api/admin/users/${id}`, { method: 'DELETE' });
     if (r.ok) { toast('已删除用户'); loadAdmin(); }
-    else { toast((await r.text()) || '删除失败'); }
+    else toast((await r.text()) || '删除失败');
   });
 }
 
