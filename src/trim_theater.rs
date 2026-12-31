@@ -45,6 +45,7 @@ fn theater_icon(icon: TheaterIcon) -> Icon {
 
 #[derive(Clone)]
 struct MarkerCluster {
+    members:Vec<usize>,
     frac: f32,
     primary_sec: f64,
     kind: String,
@@ -66,11 +67,11 @@ fn cluster_highlight_marks(
     view_e: f64,
 ) -> Vec<MarkerCluster> {
     let view_span = (view_e - view_s).max(0.5);
-    let mut visible: Vec<&HighlightMark> = marks
-        .iter()
-        .filter(|m| m.video_sec >= view_s && m.video_sec <= view_e)
+    let mut visible: Vec<(usize,&HighlightMark)> = marks
+        .iter().enumerate()
+        .filter(|(_,m)| m.video_sec >= view_s && m.video_sec <= view_e)
         .collect();
-    visible.sort_by(|a, b| {
+    visible.sort_by(|(_,a), (_,b)| {
         a.video_sec
             .partial_cmp(&b.video_sec)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -78,10 +79,10 @@ fn cluster_highlight_marks(
 
     let merge_gap = view_span * 0.024;
     let mut clusters: Vec<MarkerCluster> = Vec::new();
-    for m in visible {
+    for (idx,m) in visible {
         if let Some(last) = clusters.last_mut() {
             if (m.video_sec - last.primary_sec).abs() <= merge_gap {
-                last.count += 1;
+                last.count += 1;last.members.push(idx);
                 if mark_kind_priority(&m.kind) > mark_kind_priority(&last.kind) {
                     last.kind = m.kind.clone();
                     last.label = m.label.clone();
@@ -91,6 +92,7 @@ fn cluster_highlight_marks(
         }
         let frac = ((m.video_sec - view_s) / view_span).clamp(0.015, 0.985) as f32;
         clusters.push(MarkerCluster {
+            members:vec![idx],
             frac,
             primary_sec: m.video_sec,
             kind: m.kind.clone(),
@@ -756,6 +758,7 @@ impl ClipLiteApp {
                             .border_color(dock_border)
                             .flex()
                             .flex_col()
+                            .child(self.mark_controls(cx))
                             // A. Insights Capture Signature Highlight Marker Lane right above scrub bar
                             .when(!clusters.is_empty(), |dock| {
                                 dock.child(self.render_marker_lane(
@@ -1824,7 +1827,7 @@ impl ClipLiteApp {
                             .children(self.clip_marks.iter().enumerate().map(|(mi, m)| {
                                 let ts = m.video_sec;
                                 let is_kill = m.kind == "kill";
-                                let is_manual = m.kind == "manual";
+                                let is_manual = m.kind == "manual" || crate::studio::is_down(&m.kind);
                                 let icon_name = if is_kill {
                                     TheaterIcon::Bullet
                                 } else if is_manual {
@@ -1839,7 +1842,7 @@ impl ClipLiteApp {
                                 } else {
                                     p.danger
                                 };
-                                let kind_tag = if is_kill {
+                                let kind_tag = if crate::studio::is_down(&m.kind){"击倒"}else if is_kill {
                                     "击杀"
                                 } else if is_manual {
                                     "书签"
@@ -1854,14 +1857,14 @@ impl ClipLiteApp {
                                     .rounded(px(8.))
                                     .bg(dock_bg)
                                     .border_1()
-                                    .border_color(divider_col)
+                                    .border_color(if self.mark_selected==Some(mi){p.accent}else{divider_col})
                                     .hover(move |s| s.bg(row_hover))
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.jump_to_highlight(ts, is_kill || is_manual, dur, window, cx);
+                                        this.pick_mark(mi,window,cx);
                                     }))
                                     .child(
                                         div()
@@ -1956,7 +1959,7 @@ impl ClipLiteApp {
         &self,
         id_prefix: &'static str,
         clusters: &[MarkerCluster],
-        dur: f64,
+        _dur: f64,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1977,10 +1980,10 @@ impl ClipLiteApp {
                     .w_full()
                     .h_full()
                     .children(clusters.iter().enumerate().map(|(ci, c)| {
-                        let ts = c.primary_sec;
+
                         let is_kill = c.kind == "kill";
-                        let is_manual = c.kind == "manual";
-                        let is_positive = is_kill || is_manual;
+                        let is_manual = c.kind == "manual" || crate::studio::is_down(&c.kind);
+
                         let icon_name = if is_kill {
                             TheaterIcon::Bullet
                         } else if is_manual {
@@ -1999,11 +2002,14 @@ impl ClipLiteApp {
                         } else {
                             p.danger
                         };
-                        let lbl = c.label.clone();
+                        let first=c.members[0];
+                        let selected=self.mark_selected.is_some_and(|i| c.members.contains(&i));
                         let count = c.count;
 
                         div()
                             .id((id_prefix, ci))
+                            .when(selected,|d|d.bg(rgba(0x11bd8966)))
+                            .when(count>1,|d|d.on_hover(cx.listener(move|this,b:&bool,_,cx|this.mark_hover(ci,*b,cx))))
                             .cursor_pointer()
                             .absolute()
                             .top_0()
@@ -2018,14 +2024,7 @@ impl ClipLiteApp {
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.jump_to_highlight(ts, is_positive, dur, window, cx);
-                                this.notice = format!(
-                                    "已定位高光 · {} ({})",
-                                    lbl,
-                                    format_timecode(ts)
-                                )
-                                .into();
-                                cx.notify();
+                                this.pick_mark(first,window,cx);
                             }))
                             .child(
                                 div()
@@ -2064,7 +2063,8 @@ impl ClipLiteApp {
                                     .rounded_full()
                                     .bg(icon_col),
                             )
-                    })),
+                    }))
+                    .when_some(self.mark_hovered.and_then(|ci|clusters.get(ci).filter(|c|c.count>1).map(|c|(ci,c))),|d,(ci,c)|d.child(self.mark_popup(c,ci,cx))),
             )
     }
 
@@ -2497,6 +2497,7 @@ impl ClipLiteApp {
                     .border_color(rgb(0x1a1e2e))
                     .flex()
                     .flex_col()
+                    .child(self.mark_controls(cx))
                     .when(!clusters.is_empty(), |dock| {
                         dock.child(self.render_marker_lane("fs-mk", &clusters, dur, p, cx))
                     })

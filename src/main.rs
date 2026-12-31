@@ -14,6 +14,7 @@ mod montage;
 mod picker;
 mod r6_rec;
 mod storage;
+mod studio;
 mod ui;
 mod updater;
 mod uploader;
@@ -389,10 +390,16 @@ fn run_tray_host(open_ui_on_start: bool) {
 
     let mut msg = MSG::default();
     let mut hotkey_check_tick: u32 = 0;
+    let mut down_registered=false;
     loop {
         hotkey_check_tick = hotkey_check_tick.wrapping_add(1);
         if hotkey_check_tick % 20 == 0 {
-            let desired = engine.snapshot().config.bookmark_hotkey;
+            use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey,UnregisterHotKey,MOD_ALT,MOD_NOREPEAT};
+            let snap=engine.snapshot();
+            let want_down=snap.recording && snap.active_file.to_ascii_lowercase().contains("rainbowsix") && studio::Options::read().mode==3;
+            if want_down && !down_registered {down_registered=unsafe{RegisterHotKey(None,2,MOD_ALT|MOD_NOREPEAT,0x77)}.is_ok();}
+            if !want_down && down_registered {let _=unsafe{UnregisterHotKey(None,2)};down_registered=false;}
+            let desired = snap.config.bookmark_hotkey;
             sync_hotkey(&desired, &mut active_hotkey);
         }
 
@@ -403,6 +410,7 @@ fn run_tray_host(open_ui_on_start: bool) {
             if msg.message == 0x0312 && msg.wParam.0 as i32 == HOTKEY_BOOKMARK_ID {
                 let _ = engine.add_bookmark();
             }
+            if msg.message==0x0312 && msg.wParam.0==2 && down_registered { let _=engine.add_down(); }
             // WM_CLOSE (0x0010), WM_QUERYENDSESSION (0x0011), WM_QUIT (0x0012), WM_ENDSESSION (0x0016)
             if matches!(msg.message, 0x0010 | 0x0011 | 0x0012 | 0x0016) {
                 system_ending = true;

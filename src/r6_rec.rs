@@ -21,6 +21,8 @@ const TIME_MAGIC: &[u8] = &[0x1F, 0x07, 0xEF, 0xC9, 0x04];
 pub struct HighlightMark {
     /// Timestamp in seconds relative to the start of the MP4 file.
     pub video_sec: f64,
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub game_id:String,
     /// `"kill"`, `"death"`, or `"manual"`.
     pub kind: String,
     /// 1-based round number if parsed from R6 `.rec`.
@@ -45,6 +47,7 @@ pub fn marks_sidecar_path(mp4_path: &str) -> PathBuf {
 }
 
 pub fn delete_marks_sidecar(mp4_path: &str) {
+    let _=fs::remove_file(format!("{mp4_path}.marks.edited"));
     let p = marks_sidecar_path(mp4_path);
     if p.exists() {
         let _ = fs::remove_file(p);
@@ -62,6 +65,7 @@ pub fn append_manual_mark(mp4_path: &str, video_sec: f64) -> Result<usize, Strin
 
     let manual_idx = marks.iter().filter(|m| m.kind == "manual").count() + 1;
     marks.push(HighlightMark {
+        game_id:String::new(),
         video_sec: video_sec.max(0.0),
         kind: "manual".to_string(),
         round: 0,
@@ -94,6 +98,7 @@ pub fn append_game_mark(
         .unwrap_or_default();
 
     marks.push(HighlightMark {
+        game_id:String::new(),
         video_sec: video_sec.max(0.0),
         kind: kind.to_string(),
         round,
@@ -125,7 +130,9 @@ pub fn load_or_extract_marks(
         .and_then(|text| serde_json::from_str::<Vec<HighlightMark>>(&text).ok())
         .unwrap_or_default();
 
-    let has_auto = existing.iter().any(|m| m.kind != "manual");
+    if PathBuf::from(mp4_path).file_name().and_then(|n|n.to_str()).is_some_and(crate::studio::tagged){return existing;}
+    if sidecar.exists() && PathBuf::from(format!("{mp4_path}.marks.edited")).is_file(){return existing;}
+    let has_auto = existing.iter().any(|m| m.kind == "kill" || m.kind=="death");
     if !existing.is_empty() && (has_auto || !mp4_path.to_ascii_lowercase().contains("rainbowsix")) {
         return existing;
     }
@@ -239,6 +246,7 @@ pub fn extract_r6_marks_for_mp4(
             };
 
             marks.push(HighlightMark {
+                game_id:rec_path.parent().and_then(|p|p.file_name()).unwrap_or_default().to_string_lossy().into_owned(),
                 video_sec: (clamped_sec * 10.0).round() / 10.0,
                 kind: ev.kind.to_string(),
                 round: ev.round,

@@ -449,8 +449,17 @@ impl RecorderEngine {
             // Background-extract R6 `.rec` kill/death highlights into `<mp4>.marks.json` so Clips tab opens instantly.
             if finished_path.to_ascii_lowercase().contains("rainbowsix") {
                 let marks_path = finished_path.clone();
+                let mode=crate::studio::Options::read().mode;
+                let studio_eng=self.clone();
                 std::thread::spawn(move || {
-                    let _ = crate::r6_rec::load_or_extract_marks(&marks_path, dur_sec, &r6_dir);
+                    if mode>0 {std::thread::sleep(std::time::Duration::from_secs(3));}
+                    let marks=crate::r6_rec::load_or_extract_marks(&marks_path, dur_sec, &r6_dir);
+                    if mode>0 && !marks.is_empty(){
+                        if let Err(e)=crate::studio::export(&marks_path,dur_sec,mode,&marks){
+                            if let Ok(mut st)=studio_eng.inner.lock(){st.last_error=format!("彩六集锦：{e}");}
+                        }
+                        studio_eng.refresh_recordings();
+                    }
                 });
             }
             self.refresh_recordings();
@@ -683,6 +692,12 @@ impl RecorderEngine {
         self.update_config(cfg)
     }
 
+    pub fn add_down(&self)->Option<()>{
+        let st=self.inner.lock().ok()?;
+        let sess=st.session.as_ref()?;
+        if !sess.output_path.to_lowercase().contains("rainbowsix"){return None}
+        crate::r6_rec::append_game_mark(&sess.output_path,sess.started_at.elapsed().as_secs_f64(),"down",0,"击倒".into()).ok()
+    }
     /// Record a manual highlight bookmark at the current recording timestamp (global hotkey).
     /// Returns `Some((bookmark_index, video_sec))` when actively recording, or `None` when idle.
     pub fn add_bookmark(&self) -> Option<(usize, f64)> {

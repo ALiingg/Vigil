@@ -866,6 +866,10 @@ impl PreviewPlayer {
         self.shared.eof.store(false, Ordering::Release);
         if let Ok(mut g) = self.shared.ctrl.lock() {
             g.seek_seq = g.seek_seq.wrapping_add(1);
+            // A pending frame belongs to the previous request, even if paused.
+            if let Ok(mut slot) = self.shared.latest_frame.lock() {
+                *slot = None;
+            }
             g.seek_req = Some((clamped, fast_keyframe));
             g.video_seeking = true;
             g.position_sec = clamped;
@@ -1811,17 +1815,14 @@ fn video_preview_worker(path: String, max_w: u32, shared: Arc<PreviewShared>) {
         if let Some((target_sec, fast, my_seq)) = pending_seek {
             wall_anchor = None;
             last_emitted_ts = -1.0;
-            let seek_started = Instant::now();
             let target_hns = (target_sec.max(0.0) * 10_000_000.0) as i64;
             let prop = PROPVARIANT::from(target_hns);
             let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &prop) };
 
-            // 150 frames covers a full 2-second 60fps GOP for frame-accurate seeks,
-            // guarded by a hard 350ms budget + 60ms provisional keyframe display so slow CPUs /
-            // huge GOPs / deep seeks never stall the preview or appear frozen.
-            let max_reads = if fast { 4 } else { 150 };
+            // Dragging uses a keyframe. On release, decode forward instead of
+            // committing a preroll sample when opening the file took >350ms.
+            let max_reads = if fast { 4 } else { 1800 };
             let mut chosen: Option<(i64, IMFSample)> = None;
-            let mut emitted_provisional = false;
             for _ in 0..max_reads {
                 if shared.stop.load(Ordering::Acquire) {
                     chosen = None;
@@ -1864,51 +1865,35 @@ fn video_preview_worker(path: String, max_w: u32, shared: Arc<PreviewShared>) {
                     break;
                 }
                 if let Some(s) = sample_opt {
-                    if !fast
-                        && !emitted_provisional
-                        && ts < target_hns - 150_000
-                        && seek_started.elapsed() >= Duration::from_millis(60)
-                    {
-                        if let Ok(frame) =
-                            sample_to_decoded_frame(&s, src_w, src_h, stride, max_w)
-                        {
-                            let sec = (ts as f64 / 10_000_000.0).max(0.0);
-                            if let Ok(mut slot) = shared.latest_frame.lock() {
-                                *slot = Some((sec, frame));
-                            }
-                            emitted_provisional = true;
-                        }
-                    }
                     chosen = Some((ts, s));
-                    if fast
-                        || ts >= target_hns - 150_000
-                        || seek_started.elapsed() >= Duration::from_millis(350)
-                    {
+                    if fast || ts >= target_hns - 10_000 {
                         break;
                     }
                 }
             }
-            if let Some((ts, sample)) = chosen {
-                if let Ok(frame) = sample_to_decoded_frame(&sample, src_w, src_h, stride, max_w) {
-                    let sec = (ts as f64 / 10_000_000.0).max(0.0);
-                    current_reader_sec = sec;
-                    last_emitted_ts = sec;
-                    last_emit_wall = Instant::now();
-                    if let Ok(mut slot) = shared.latest_frame.lock() {
-                        *slot = Some((sec, frame));
-                    }
-                    if let Ok(mut g) = shared.ctrl.lock() {
-                        if g.seek_seq == my_seq {
-                            g.video_seeking = false;
-                            if !g.playing {
-                                g.position_sec = sec;
-                            }
-                            shared.wake.notify_all();
-                        }
-                    }
+            let decoded = chosen.and_then(|(ts, sample)| {
+                let sec = (ts as f64 / 10_000_000.0).max(0.0);
+                if !fast && sec + 0.05 < target_sec {
+                    return None;
                 }
-            } else if let Ok(mut g) = shared.ctrl.lock() {
+                sample_to_decoded_frame(&sample, src_w, src_h, stride, max_w)
+                    .ok().map(|frame| (sec, frame))
+            });
+            if let Ok(mut g) = shared.ctrl.lock() {
                 if g.seek_seq == my_seq {
+                    if let Some((sec, frame)) = decoded {
+                        current_reader_sec = sec;
+                        last_emitted_ts = sec;
+                        last_emit_wall = Instant::now();
+                        if let Ok(mut slot) = shared.latest_frame.lock() {
+                            *slot = Some((sec, frame));
+                        }
+                        if !g.playing {
+                            g.position_sec = sec;
+                        }
+                    } else {
+                        current_reader_sec = -1.0;
+                    }
                     g.video_seeking = false;
                     shared.wake.notify_all();
                 }
@@ -2068,11 +2053,11 @@ fn video_preview_worker(path: String, max_w: u32, shared: Arc<PreviewShared>) {
         if let Ok(frame) = sample_to_decoded_frame(&sample, src_w, src_h, stride, max_w) {
             last_emitted_ts = sec;
             last_emit_wall = Instant::now();
-            if let Ok(mut slot) = shared.latest_frame.lock() {
-                *slot = Some((sec, frame));
-            }
             if let Ok(mut g) = shared.ctrl.lock() {
                 if g.playing && g.play_epoch == epoch && g.seek_req.is_none() {
+                    if let Ok(mut slot) = shared.latest_frame.lock() {
+                        *slot = Some((sec, frame));
+                    }
                     g.position_sec = sec;
                 }
             }
@@ -2503,6 +2488,14 @@ pub fn stitch_mp4_segments(
     target_max_mb: Option<f64>,
     audio_gain: f32,
 ) -> Result<String, String> {
+    stitch_with_offsets(input_path, output_dir, segments, target_max_mb, audio_gain, &mut Vec::new())
+}
+
+pub fn stitch_with_offsets(
+    input_path: &str, output_dir: Option<&str>, segments: &[(f64, f64)],
+    target_max_mb: Option<f64>, audio_gain: f32, offsets: &mut Vec<(i64,i64,i64)>
+) -> Result<String,String> {
+    offsets.clear();
     if segments.is_empty() {
         return Err("拼接队列为空，请先添加至少一个片段".into());
     }
@@ -2546,7 +2539,7 @@ pub fn stitch_mp4_segments(
         .map_err(|e| format!("MFStartup 失败: {e}"))?;
 
     let result = match target_max_mb {
-        None => stitch_lossless_inner(input_path, &out_str, &valid),
+        None => stitch_lossless_inner(input_path, &out_str, &valid,offsets),
         Some(mb) => stitch_compressed_inner(input_path, &out_str, &valid, mb, audio_gain),
     };
 
@@ -2563,6 +2556,7 @@ fn stitch_lossless_inner(
     input_path: &str,
     output_path: &str,
     segments: &[(f64, f64)],
+    offsets: &mut Vec<(i64,i64,i64)>,
 ) -> Result<(), String> {
     let in_url = HSTRING::from(input_path);
     let out_url = HSTRING::from(output_path);
@@ -2733,6 +2727,8 @@ fn stitch_lossless_inner(
         }
 
         if seg_max_rel_end > 0 {
+            // Keep the actual keyframe start and mux offset, in 100 ns ticks.
+            if let Some(base)=seg_base_ts { offsets.push((base,timeline_offset_hns,seg_max_rel_end)); }
             timeline_offset_hns += seg_max_rel_end;
         }
     }

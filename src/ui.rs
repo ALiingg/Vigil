@@ -421,6 +421,12 @@ pub struct ClipLiteApp {
     toast_gen: u64,
     settings_save_badge: Option<(SharedString, bool, u64)>,
     settings_save_gen: u64,
+    studio:crate::studio::Options,
+    studio_busy:bool,
+    mark_selected:Option<usize>,mark_hovered:Option<usize>,mark_confirm:Option<usize>,hover_serial:u64,
+    bulk_mode: bool,
+    bulk_confirm: Vec<String>,
+    bulk_selected: std::collections::HashSet<String>,
     pending_delete_path: Option<String>,
 
     input_search: Entity<InputState>,
@@ -517,6 +523,107 @@ pub struct ClipLiteApp {
     slider_mic_vol: Entity<SliderState>,
     _mic_vol_sub: Subscription,
 }
+
+fn preview_ready(first:bool, elapsed_ms:u128, waveform:bool)->bool {
+    first || elapsed_ms >= if waveform { 20000 } else { 8000 }
+}
+
+fn bulk_move(root:&std::path::Path, trash:&std::path::Path, path:&std::path::Path, size:u64)->std::io::Result<()> {
+ use std::{fs,io,os::windows::fs::MetadataExt};
+ let invalid=||io::Error::other("unsafe or changed recording");
+ let root=root.canonicalize()?;
+ if path.parent().ok_or_else(invalid)?.canonicalize()?!=root ||
+ trash.canonicalize()?.parent()!=Some(root.as_path()) ||
+ trash.symlink_metadata()?.file_attributes() & 0x400 !=0 ||
+ !matches!(path.extension().and_then(|x|x.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),"mp4"|"mkv") ||
+ path.symlink_metadata()?.len()!=size {return Err(invalid())}
+ let mut pairs=Vec::new();
+ for suffix in ["",".marks.edited",".marks.json",".wave.json",".wave2.json",".wave3.bin"] {
+  let mut name=path.file_name().ok_or_else(invalid)?.to_owned(); name.push(suffix);
+  let from=path.with_file_name(&name);let to=trash.join(name);
+  if suffix!="" && !from.try_exists()? {continue}
+  let m=from.symlink_metadata()?;
+  if !m.is_file() || m.file_attributes() & 0x400 !=0 || to.try_exists()? {return Err(invalid())}
+  pairs.push((from,to));
+ }
+ for (i,(a,b)) in pairs.iter().enumerate(){
+  if let Err(e)=fs::rename(a,b){
+   for (src,dst) in pairs[..i].iter().rev(){if !src.try_exists().unwrap_or(true){fs::rename(dst,src)?;}}
+   return Err(e)
+  }
+ }
+ Ok(())
+}
+// end bulk_move
+
+impl ClipLiteApp {
+ fn toggle_bulk(&mut self,path:&str,cx:&mut Context<Self>){
+  self.bulk_confirm.clear();
+  if !self.bulk_selected.remove(path){self.bulk_selected.insert(path.to_owned());}
+  cx.notify();
+ }
+ fn bulk_pick(&self,item:&RecordingItem,idx:usize,cx:&mut Context<Self>)->AnyElement{
+  let path=item.path.clone();
+  let busy=self.snap.recording && self.snap.active_file.eq_ignore_ascii_case(&path);
+  Button::new(("bulk-pick",idx)).small().label(if busy{"录制中"}else if self.bulk_selected.contains(&path){"✓ 已选"}else{"选择"})
+   .on_click(cx.listener(move|this,_,_,cx|{cx.stop_propagation();if !busy{this.toggle_bulk(&path,cx);}})).into_any_element()
+ }
+ fn bulk_bar(&self,entries:&[LibraryEntry<'_>],cx:&mut Context<Self>)->AnyElement{
+  let mut bar=div().flex().items_center().gap_2().text_xs().child(Button::new("multi").small().label(if self.bulk_mode{"退出多选"}else{"多选"}).on_click(cx.listener(|this,_,_,cx|{
+    this.bulk_mode=!this.bulk_mode;this.bulk_selected.clear();this.bulk_confirm.clear();this.pending_delete_path=None;cx.notify();
+  })));
+  if self.bulk_mode{
+   let all:Vec<_>=entries.iter().filter_map(|e|match e{
+    LibraryEntry::Local{rec,..} if !(self.snap.recording && self.snap.active_file.eq_ignore_ascii_case(&rec.path))=>Some(rec.path.clone()),_=>None
+   }).collect();
+   let selected:Vec<_>=all.iter().filter(|x|self.bulk_selected.contains(*x)).cloned().collect();
+   let n=selected.len();
+   bar=bar.child(Button::new("bulk-all").small().label("全选当前页").on_click(cx.listener(move|this,_,_,cx|{
+    this.bulk_selected=all.iter().cloned().collect();this.bulk_confirm.clear();cx.notify();
+   }))).child(Button::new("bulk-clear").small().label("清空选择").on_click(cx.listener(|this,_,_,cx|{
+    this.bulk_selected.clear();this.bulk_confirm.clear();cx.notify();
+   })));
+   if n>0{
+    let confirmed=self.bulk_confirm==selected;
+    bar=bar.child(Button::new("bulk-remove").small().danger().label(if confirmed{format!("确认移走 {n} 项")}else{format!("批量删除 ({n})")}).on_click(cx.listener(move|this,_,_,cx|{
+     if confirmed && this.bulk_confirm==selected {this.bulk_apply(&selected);}else{this.bulk_confirm=selected.clone();}
+     cx.notify();
+    })));
+   }
+   bar=bar.child("仅当前筛选的本地录像 · 移入 Vigil_Trash 暂存目录");
+  }
+  if !self.bulk_mode{
+   if self.studio.mode>0{
+    bar=bar.child("对局结束自动剪辑   /   前 8 秒 · 后 4 秒   /   相邻镜头合并");
+    if self.studio.mode==3{bar=bar.child("录制中 Alt+F8 补记击倒");}
+   }
+  }
+  bar.into_any_element()
+ }
+ fn bulk_apply(&mut self,selected:&[String]){
+  self.bulk_confirm.clear();
+  let snap=self.engine.snapshot();
+  let root=std::path::PathBuf::from(&snap.config.output_dir);
+  let trash=root.join(format!("Vigil_Trash_{}",chrono::Utc::now().timestamp_millis()));
+  if std::fs::create_dir(&trash).is_err(){self.notice="无法创建暂存目录".to_string().into();return;}
+  if self.inspected_clip_path.as_ref().is_some_and(|s|selected.contains(s)){self.inspected_clip_path=None;}
+  self.preview_gen=self.preview_gen.wrapping_add(1);self.preview_playing=false;self.preview_player=None;
+  self.selected_clip=None;self.waveform_cancel.store(true,std::sync::atomic::Ordering::Release);
+  self.preview_image=None;self.clip_marks.clear();self.clip_waveform=Arc::new(Vec::new());
+  self.waveform_loading=false;self.stitch_segments.clear();self.last_share_url=None;
+  let mut moved=0;
+  for path in selected{
+   if snap.recording && snap.active_file.eq_ignore_ascii_case(path){continue}
+   if let Some(rec)=self.recordings.iter().find(|r|r.path==*path){
+    if bulk_move(&root,&trash,std::path::Path::new(path),rec.size_bytes).is_ok(){moved+=1;}
+   }
+  }
+  self.bulk_selected.clear();self.bulk_mode=false;
+  self.engine.refresh_recordings();self.recordings=self.engine.recordings();self.snap=self.engine.snapshot();
+  self.notice=format!("已移走 {moved} 项，跳过 {} 项 · {}",selected.len()-moved,trash.display()).into();
+ }
+}
+
 
 impl ClipLiteApp {
     pub fn new(engine: RemoteEngine, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -868,6 +975,9 @@ impl ClipLiteApp {
             toast_gen: 0,
             settings_save_badge: None,
             settings_save_gen: 0,
+            studio:crate::studio::Options::read(),studio_busy:false,
+            mark_selected:None,mark_hovered:None,mark_confirm:None,hover_serial:0,
+            bulk_mode:false, bulk_confirm:Vec::new(), bulk_selected:Default::default(),
             pending_delete_path: None,
             input_search,
             input_new_game,
@@ -1438,7 +1548,7 @@ impl ClipLiteApp {
                     if let Ok(marks) = serde_json::from_str::<Vec<HighlightMark>>(&text) {
                         let kills = marks
                             .iter()
-                            .filter(|m| m.kind == "kill" || m.kind == "manual")
+                            .filter(|m| m.kind == "kill" || m.kind == "manual" || crate::studio::is_down(&m.kind))
                             .count();
                         self.marks_badge_cache.insert(item.path.clone(), kills);
                     }
@@ -1974,6 +2084,7 @@ impl ClipLiteApp {
     }
 
     fn select_clip_for_trim(&mut self, item: RecordingItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_selected=None;self.mark_hovered=None;self.mark_confirm=None;
         let clip_path = item.path.clone();
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let gen_id = self.preview_gen;
@@ -2023,6 +2134,10 @@ impl ClipLiteApp {
         });
         window.focus(&self.app_focus, cx);
 
+        let start = std::time::Instant::now();
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_frame=ready.clone();
+        let ready_wave=ready.clone();
         // Start persistent hardware-accelerated A/V preview decoder (720p HD + synchronized WASAPI audio)
         let eff_vol = if self.preview_muted {
             0.0
@@ -2055,6 +2170,7 @@ impl ClipLiteApp {
                         if let Some(ref player) = this.preview_player {
                             if let Some((sec, frame)) = player.take_latest_frame() {
                                 if let Some(new_img) = frame.into_render_image() {
+                                    ready_frame.store(true,std::sync::atomic::Ordering::Release);
                                     if let Some(old_img) = this.preview_image.replace(new_img) {
                                         let _ = win.drop_image(old_img);
                                     }
@@ -2108,6 +2224,11 @@ impl ClipLiteApp {
         let _ = std::thread::Builder::new()
             .name("vigil-waveform".into())
             .spawn(move || {
+                while !preview_ready(ready_wave.load(std::sync::atomic::Ordering::Acquire),start.elapsed().as_millis(),true) {
+                    if cancel_bg.load(std::sync::atomic::Ordering::Relaxed){return;}
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed){return;}
                 let wave = clipper::extract_audio_waveform_cancellable(&path_wave, &cancel_bg);
                 let _ = tx_wf.send(wave);
             });
@@ -2137,9 +2258,15 @@ impl ClipLiteApp {
         .detach();
 
         let path_bg = clip_path.clone();
+        let cancel_probe=self.waveform_cancel.clone();
         let path_marks = clip_path.clone();
         let r6_dir_cfg = self.snap.config.r6_dir.clone();
         cx.spawn_in(window, async move |this, cx| {
+            while !preview_ready(ready.load(std::sync::atomic::Ordering::Acquire),start.elapsed().as_millis(),false) {
+                if cancel_probe.load(std::sync::atomic::Ordering::Relaxed){return;}
+                cx.background_executor().timer(Duration::from_millis(40)).await;
+            }
+            if cancel_probe.load(std::sync::atomic::Ordering::Relaxed){return;}
             let dur = cx
                 .background_executor()
                 .spawn(async move { clipper::get_mp4_duration_sec(&path_bg).unwrap_or(15.0) })
@@ -2190,7 +2317,7 @@ impl ClipLiteApp {
                 if this.preview_gen == gen_id {
                     let kills = marks
                         .iter()
-                        .filter(|m| m.kind == "kill" || m.kind == "manual")
+                        .filter(|m| m.kind == "kill" || m.kind == "manual" || crate::studio::is_down(&m.kind))
                         .count();
                     if let Some(ref clip) = this.selected_clip {
                         this.marks_badge_cache.insert(clip.path.clone(), kills);
@@ -2431,7 +2558,7 @@ impl ClipLiteApp {
         let mut raw: Vec<(f64, f64, String)> = self
             .clip_marks
             .iter()
-            .filter(|m| m.kind == "kill" || m.kind == "manual")
+            .filter(|m| m.kind == "kill" || m.kind == "manual" || crate::studio::is_down(&m.kind))
             .map(|m| {
                 (
                     (m.video_sec - 10.0).max(0.0),
@@ -2657,12 +2784,14 @@ impl ClipLiteApp {
         match r6_rec::append_manual_mark(&path, ts) {
             Ok(idx) => {
                 let mark = HighlightMark {
+                    game_id:String::new(),
                     video_sec: ts,
                     kind: "manual".to_string(),
                     round: 0,
                     clock_str: format_timecode(ts),
                     label: format!("高光标记 #{idx}"),
                 };
+                self.mark_selected=None;self.mark_confirm=None;self.mark_hovered=None;
                 self.clip_marks.push(mark);
                 self.clip_marks.sort_by(|a, b| {
                     a.video_sec
@@ -2672,7 +2801,7 @@ impl ClipLiteApp {
                 let hl_cnt = self
                     .clip_marks
                     .iter()
-                    .filter(|m| m.kind == "kill" || m.kind == "manual")
+                    .filter(|m| m.kind == "kill" || m.kind == "manual" || crate::studio::is_down(&m.kind))
                     .count();
                 self.marks_badge_cache.insert(path, hl_cnt);
                 self.show_toast(
@@ -5089,6 +5218,7 @@ impl ClipLiteApp {
                         .items_center()
                         .text_xs()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.bulk_mode {if !is_active_rec {this.toggle_bulk(&path_sel,cx);} return;}
                             if this.inspected_clip_path.as_deref() != Some(path_sel.as_str())
                                 || this.inspected_cloud_id.is_some()
                             {
@@ -5099,6 +5229,7 @@ impl ClipLiteApp {
                                 cx.notify();
                             }
                         }))
+                        .when(self.bulk_mode, |d| d.child(self.bulk_pick(rec, idx, cx)))
                         .child(
                             div()
                                 .flex_1()
@@ -5721,6 +5852,25 @@ impl ClipLiteApp {
             }),
         }
 
+        // Pair saved R6 highlights with their original after sorting/filtering.
+        let paired=self.clips_scope==ClipsScope::Originals && self.studio.mode>0;
+        if paired {
+            let mut pairs=Vec::with_capacity(filtered.len());
+            for e in filtered.drain(..){
+                let children=match &e{
+                    LibraryEntry::Local{rec,..}=>children_by_parent.get(&rec.filename.to_ascii_lowercase()),
+                    _=>None
+                };
+                pairs.push(e);
+                if let Some(items)=children{
+                    for &rec in items.iter().filter(|x|crate::studio::tagged(&x.filename)){
+                        let name=rec.filename.to_ascii_lowercase();
+                        pairs.push(LibraryEntry::Local{rec,in_cloud:cloud_names.contains(&name)||uploaded_set.contains(&name)});
+                    }
+                }
+            }
+            filtered=pairs;
+        }
         let has_active_filter = self.clips_game_filter.is_some()
             || self.clips_date_filter != DateFilter::All
             || self.clips_only_highlights
@@ -5774,6 +5924,12 @@ impl ClipLiteApp {
             (win_w - 116.0).max(520.0)
         };
         let cols = ((grid_area_w + 12.0) / 292.0).floor().clamp(2.0, 6.0) as usize;
+        let mut slots=Vec::new();
+        for (i,entry) in filtered.iter().enumerate(){
+            if paired && slots.len()%cols==cols-1 && matches!(entry,LibraryEntry::Local{rec,..} if !rec.is_clip)
+               && matches!(filtered.get(i+1),Some(LibraryEntry::Local{rec,..}) if crate::studio::tagged(&rec.filename)){slots.push(None);}
+            slots.push(Some((i,entry)));
+        }
         let card_w = ((grid_area_w - ((cols as f32 - 1.0) * 12.0)) / cols as f32)
             .floor()
             .max(200.0);
@@ -5813,6 +5969,7 @@ impl ClipLiteApp {
             .flex()
             .flex_col()
             .gap_3()
+            .when(self.clips_scope!=ClipsScope::Cloud, |d|d.child(self.studio_bar(p,cx)))
             // Arke-style Library Filter & View Toolbar (pinned above scroll area)
             .child(
                 div()
@@ -6194,6 +6351,7 @@ impl ClipLiteApp {
                         )
                     }),
             )
+            .when(self.clips_scope != ClipsScope::Cloud, |d| d.child(self.bulk_bar(&filtered,cx)))
             // Main 2-column Arke Explorer layout: independent scroll for left gallery/list and pinned right inspector
             .child(if self.clips_scope == ClipsScope::Cloud {
                 self.render_cloud_library_body(active_query, p, cx)
@@ -6249,7 +6407,9 @@ impl ClipLiteApp {
                                     .grid()
                                     .grid_cols(cols as u16)
                                     .gap_3()
-                                    .children(filtered.iter().enumerate().map(|(idx, entry)| match entry {
+                                    .children(slots.into_iter().map(|slot| {
+                                       let Some((idx,entry))=slot else{return div().into_any_element()};
+                                       match entry {
                                         LibraryEntry::Local { rec: item, in_cloud } => {
                                         let in_cloud = *in_cloud;
                                         let is_selected = matches!(
@@ -6270,7 +6430,8 @@ impl ClipLiteApp {
                                             .get(&item.path)
                                             .copied()
                                             .unwrap_or(0);
-                                        let badge_color = game_accent_color(&item.game_name, p);
+                                        let is_reel=crate::studio::tagged(&item.filename);
+                                        let badge_color = if is_reel{rgb(0x02cc9a)}else{game_accent_color(&item.game_name, p)};
                                         let friendly_time = format_unix_short(item.modified_unix);
                                         let path_sel = item.path.clone();
                                         let item_trim = (*item).clone();
@@ -6296,6 +6457,7 @@ impl ClipLiteApp {
                                             .flex()
                                             .flex_col()
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.bulk_mode {if !is_active_rec {this.toggle_bulk(&path_sel,cx);} return;}
                                                 if this.inspected_clip_path.as_deref()
                                                     != Some(path_sel.as_str())
                                                     || this.inspected_cloud_id.is_some()
@@ -6308,6 +6470,7 @@ impl ClipLiteApp {
                                                     cx.notify();
                                                 }
                                             }))
+                        .when(self.bulk_mode, |d| d.child(self.bulk_pick(item, idx, cx)))
                                             // 16:9 Cover Image + Overlay Badges
                                             .child(
                                                 div()
@@ -6389,7 +6552,7 @@ impl ClipLiteApp {
                                                                             .text_xs()
                                                                             .font_medium()
                                                                             .text_color(rgb(0xffffff))
-                                                                            .child(item.game_name.clone()),
+                                                                            .child(if is_reel{"自动集锦".to_owned()}else{item.game_name.clone()}),
                                                                     ),
                                                             )
                                                             .when(in_cloud, |el| {
@@ -6603,7 +6766,7 @@ impl ClipLiteApp {
                                                                             .truncate()
                                                                             .child(format!(
                                                                                 "{} · {}",
-                                                                                item.game_name,
+                                                                                if is_reel{"彩六高光"}else{item.game_name.as_str()},
                                                                                 friendly_time
                                                                             )),
                                                                     ),
@@ -7075,7 +7238,7 @@ impl ClipLiteApp {
                                                 )
                                                 .into_any_element()
                                         }
-                                    }))
+                                    }}))
                                     .into_any_element()
                             } else {
                                 // Compact List View
@@ -11547,6 +11710,9 @@ impl Render for ClipLiteApp {
             .flex_col()
             .bg(if is_fs { rgb(0x000000) } else { p.app_bg })
             .text_color(p.text_primary)
+            .when(!is_fs && self.studio.scene>0,|d|d.when_some(sector_image(self.studio.scene),|d,bg|d
+                .child(img(bg).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
+                .child(div().absolute().inset_0().bg(if is_dark{rgba(0x030c10aa)}else{rgba(0xffffffad)}))))
             .when_some(fs_clip, |el, clip| {
                 el.child(self.render_fullscreen_player(&clip, &p, cx))
             })
@@ -12352,3 +12518,4 @@ fn format_unix_full(ts: i64) -> String {
 }
 
 include!("trim_theater.rs");
+include!("studio_ui.rs");
