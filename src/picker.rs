@@ -28,6 +28,45 @@ pub const PICK_WALLPAPER_ARG: &str = "--pick-wallpaper";
 pub const PICK_FOLDER_ARG: &str = "--pick-folder";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+pub const OPEN_CREDIT_ARG: &str = "--open-credit";
+pub const CREDITS: [(&str, &str, &str); 2] = [
+    ("总开发", "ALing-v-", "https://space.bilibili.com/400521082"),
+    ("产品设计与测试", "Tudan土旦", "https://space.bilibili.com/3369959"),
+];
+
+// Run the registered browser handler outside the recorder's DLL restrictions.
+// Only a fixed profile index crosses the process boundary, never an arbitrary URL.
+pub fn open_credit_blocking(index: usize) -> std::io::Result<bool> {
+    let status = Command::new(std::env::current_exe()?)
+        .arg(OPEN_CREDIT_ARG)
+        .arg(index.to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()?;
+    Ok(status.success())
+}
+
+pub fn run_credit_child(arg: &str) -> bool {
+    let Some((_, _, url)) = arg.parse::<usize>().ok().and_then(|i| CREDITS.get(i)) else {
+        return false;
+    };
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return false;
+        }
+        let opened = crate::updater::open_url_in_browser(url).is_ok();
+        CoUninitialize();
+        opened
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn credit_child_rejects_invalid_targets() {
+    for arg in ["", "2", "-1", "https://example.org/"] {
+        assert!(!run_credit_child(arg));
+    }
+}
+
 /// Spawn an isolated `Vigil.exe --pick-folder` child and return the chosen folder path (or `None` if canceled).
 /// Run this on a background thread so the GPUI UI thread never blocks while the user browses.
 pub fn pick_folder_blocking(title: &str, initial_dir: &str) -> Option<String> {

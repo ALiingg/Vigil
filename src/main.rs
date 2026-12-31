@@ -549,7 +549,11 @@ fn main() {
         mcp::run_stdio_server();
         return;
     }
-    // Keep Windows shell dialogs isolated from the recorder and UI.
+    // Keep Windows shell dialogs and external links isolated from the recorder and UI.
+    if args.get(1).is_some_and(|a| a == picker::OPEN_CREDIT_ARG) {
+        let ok = args.len() == 3 && picker::run_credit_child(&args[2]);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     if args.get(1).is_some_and(|a| a == picker::PICK_WALLPAPER_ARG) {
         picker::run_picker_child("选择自定义背景", "", true);
         return;

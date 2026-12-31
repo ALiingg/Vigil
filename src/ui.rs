@@ -9058,10 +9058,6 @@ impl ClipLiteApp {
 
     // App chrome only: never draw these links over a recording or exported video.
     fn developer_credits(&self, p: &Palette, about: bool, cx: &mut Context<Self>) -> Div {
-        const CREDITS: [(&str, &str, &str); 2] = [
-            ("总开发", "ALing-v-", "https://space.bilibili.com/400521082"),
-            ("产品设计与测试", "Tudan土旦", "https://space.bilibili.com/3369959"),
-        ];
         let mut credits = div()
             .flex()
             .items_center()
@@ -9080,32 +9076,38 @@ impl ClipLiteApp {
                     .child("B站"),
             );
         let accent = p.accent;
-        for (index, (role, name, url)) in CREDITS.into_iter().enumerate() {
+        for (index, (role, name, url)) in picker::CREDITS.into_iter().enumerate() {
             let id = if about { "about-credit" } else { "footer-credit" };
             credits = credits.child(
                 div()
+                    .id((id, index))
+                    .occlude()
                     .flex()
                     .items_center()
                     .gap_1()
+                    .py_1()
+                    .cursor_pointer()
+                    .text_color(p.text_secondary)
+                    .hover(move |d| d.text_color(accent))
                     .child(role)
-                    .child(
-                        div()
-                            .id((id, index))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .cursor_pointer()
-                            .font_medium()
-                            .text_color(p.text_secondary)
-                            .hover(move |d| d.text_color(accent))
-                            .child(name)
-                            .child(Icon::new(IconName::ExternalLink).size(px(11.)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(error) = updater::open_url_in_browser(url) {
-                                    this.show_toast(error, true, cx);
+                    .child(div().font_medium().child(name))
+                    .child(Icon::new(IconName::ExternalLink).size(px(11.)))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move { picker::open_credit_blocking(index) })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if matches!(result, Ok(true)) {
+                                    this.show_toast(format!("已请求浏览器打开 {name} 的 B站主页"), false, cx);
+                                } else {
+                                    this.show_toast(format!("浏览器打开失败，请访问 {url}"), true, cx);
                                 }
-                            })),
-                    ),
+                            });
+                        }).detach();
+                    })),
             );
         }
         credits

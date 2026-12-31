@@ -1,5 +1,5 @@
 #define MyAppName "Vigil"
-#define MyAppVersion "0.2.9"
+#define MyAppVersion "0.2.10"
 #define MyAppPublisher "Vigil"
 #define MyAppExeName "VigilRecorder.exe"
 #define LegacyExeName "Vigil.exe"
