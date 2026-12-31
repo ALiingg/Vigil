@@ -1,6 +1,6 @@
 [package]
 name = "vigil"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2024"
 description = "Vigil — Pure-Rust Windows game recorder (WGC + Media Foundation + WASAPI) with Argus-style GPUI"
 
@@ -55,6 +55,7 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Performance",
     "Win32_UI_WindowsAndMessaging",
 ]
 

@@ -415,18 +415,18 @@ fn run_video_loop(
     let frame_interval = Duration::from_nanos(1_000_000_000 / (fps as u64));
     let duration_hns = (10_000_000i64 / (fps as i64)).max(1);
     let timer = HighResTimer::new();
-    // Allow up to ~2.5ms grace wait for an imminent DWM/WGC frame before repeating last_tex
+    // Bound jitter absorption to half a frame; never borrow time from the next tick.
     let grace_step = Duration::from_micros(500);
-    let max_grace = Duration::from_micros(2_500);
+    let max_grace = (frame_interval / 2).min(Duration::from_millis(8));
 
     let mut last_tex: Option<Arc<PooledTexture>> = None;
     let mut next_tick = Instant::now();
     let mut last_ts_hns: i64 = -1;
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let grab_deadline = Instant::now() + max_grace;
+        let grab_deadline = next_tick + max_grace;
         loop {
-            match capturer.try_grab_gpu_texture() {
+            match capturer.grab_for_tick(frame_interval) {
                 Ok(GrabOutcome::Frame(tex)) => {
                     last_tex = Some(Arc::new(tex));
                     break;
@@ -456,7 +456,7 @@ fn run_video_loop(
             if video_in_flight.load(Ordering::Acquire) >= MAX_VIDEO_IN_FLIGHT {
                 counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
             } else {
-                let mut ts_hns = (started_at.elapsed().as_nanos() / 100) as i64;
+                let mut ts_hns = (next_tick.saturating_duration_since(started_at).as_nanos() / 100) as i64;
                 if ts_hns <= last_ts_hns {
                     ts_hns = last_ts_hns + 1;
                 }

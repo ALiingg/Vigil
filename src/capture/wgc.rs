@@ -578,11 +578,15 @@ impl WgcCapturer {
     /// Copy the latest captured frame GPU-to-GPU into a free texture from our pool (zero CPU copies,
     /// zero concurrent overwrite races). Automatically recovers if capture stalls or mode-switches.
     pub fn try_grab_gpu_texture(&mut self) -> Result<GrabOutcome, String> {
+        self.grab_for_tick(Duration::ZERO)
+    }
+
+    pub fn grab_for_tick(&mut self, interval: Duration) -> Result<GrabOutcome, String> {
         self.try_upgrade_to_window_capture();
 
         match self.backend {
             CaptureBackend::Dxgi(_) => self.try_grab_dxgi_texture(),
-            CaptureBackend::Wgc(_) => self.try_grab_wgc_texture(),
+            CaptureBackend::Wgc(_) => self.try_grab_wgc_texture(interval),
         }
     }
 
@@ -712,9 +716,12 @@ impl WgcCapturer {
         outcome
     }
 
-    fn try_grab_wgc_texture(&mut self) -> Result<GrabOutcome, String> {
+    fn try_grab_wgc_texture(&mut self, interval: Duration) -> Result<GrabOutcome, String> {
         let mut need_rebuild = false;
         let mut latest = None;
+        // WGC timestamps use the QPC epoch in 100ns units. Keep the first
+        // frame within one tick; drain stale backlog on faster displays.
+        let cutoff = capture_cutoff(interval);
         let mut recreate_size: Option<SizeInt32> = None;
 
         if let CaptureBackend::Wgc(wgc) = &mut self.backend {
@@ -723,9 +730,12 @@ impl WgcCapturer {
                 loop {
                     match wgc.frame_pool.TryGetNextFrame() {
                         Ok(frame) => {
+                            let recent = cutoff.zip(frame.SystemRelativeTime().ok())
+                                .is_some_and(|(min, ts)| ts.Duration >= min);
                             if let Some(prev) = latest.replace(frame) {
                                 let _ = prev.Close();
                             }
+                            if recent { break; }
                         }
                         Err(e) => {
                             // Normal "no frame available" returns HRESULT(0) (S_OK + null surface).
@@ -1201,4 +1211,18 @@ mod tests {
             unsafe { CoUninitialize() };
         }
     }
+}
+
+fn capture_cutoff(interval: Duration) -> Option<i64> {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    if interval.is_zero() { return None; }
+    let mut hz = 0;
+    let mut now = 0;
+    unsafe {
+        QueryPerformanceFrequency(&mut hz).ok()?;
+        QueryPerformanceCounter(&mut now).ok()?;
+    }
+    if hz <= 0 { return None; }
+    let ticks = i128::from(now) * 10_000_000 / i128::from(hz);
+    Some(ticks as i64 - (interval.as_nanos() / 100) as i64)
 }

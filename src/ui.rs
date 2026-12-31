@@ -1546,6 +1546,11 @@ impl ClipLiteApp {
             String::new()
         };
 
+        // Release decoded covers once they leave the working set.
+        let keep: std::collections::HashSet<_> = self.recordings.iter().take(24)
+            .map(|item| item.path.as_str()).collect();
+        self.thumb_cache.retain(|path, _| keep.contains(path.as_str()));
+        self.thumb_attempted_meta.retain(|path, _| keep.contains(path.as_str()));
         let mut todo: Vec<String> = Vec::new();
         for item in self.recordings.iter().take(24) {
             if !active_path.is_empty() && item.path.eq_ignore_ascii_case(&active_path) {
@@ -1585,13 +1590,14 @@ impl ClipLiteApp {
         }
 
         cx.spawn_in(window, async move |this, cx| {
-            for path in todo {
+            let count = todo.len();
+            for (i, path) in todo.into_iter().enumerate() {
                 let p_bg = path.clone();
                 let decoded = cx
                     .background_executor()
                     .spawn(async move {
-                        clipper::decode_preview_frame(&p_bg, 2.0, 380)
-                            .or_else(|_| clipper::decode_preview_frame(&p_bg, 0.0, 380))
+                        clipper::decode_preview_frame(&p_bg, 2.0, 288)
+                            .or_else(|_| clipper::decode_preview_frame(&p_bg, 0.0, 288))
                             .ok()
                     })
                     .await;
@@ -1600,7 +1606,7 @@ impl ClipLiteApp {
                     if let Some(frame) = decoded {
                         this.thumb_cache.insert(path, frame.into_render_image());
                     }
-                    cx.notify();
+                    if i == 0 || i + 1 == count || i % 4 == 3 { cx.notify(); }
                 });
                 if res.is_err() {
                     break;

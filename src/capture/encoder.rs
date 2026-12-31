@@ -27,8 +27,6 @@ const CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE: GUID =
     GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
 const CODECAPI_AVENC_COMMON_MEAN_BITRATE: GUID =
     GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
-const CODECAPI_AVENC_COMMON_MAX_BITRATE: GUID =
-    GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
 const CODECAPI_AVENC_COMMON_BUFFER_SIZE: GUID =
     GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
 const CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED: GUID =
@@ -37,8 +35,8 @@ const CODECAPI_AVENC_MPV_GOP_SIZE: GUID =
     GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
 const CODECAPI_AVENC_VIDEO_FORCE_KEY_FRAME: GUID =
     GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
-// eAVEncCommonRateControlMode_PeakConstrainedVBR = 2
-const RATE_CONTROL_PEAK_CONSTRAINED_VBR: u32 = 2;
+// eAVEncCommonRateControlMode_CBR = 0
+const RATE_CONTROL_CBR: u32 = 0;
 
 #[inline]
 fn pack_u64(hi: u32, lo: u32) -> u64 {
@@ -279,17 +277,15 @@ impl MfMp4Encoder {
 
             let gop_frames = fps.saturating_mul(2).max(1);
             let bitrate_bps = bitrate_kbps.saturating_mul(1000);
-            let max_bitrate_bps = bitrate_bps.saturating_mul(115) / 100;
             let buf_bytes = (bitrate_bps / 8).max(256_000);
             let mut enc_params: Option<IMFAttributes> = None;
             if MFCreateAttributes(&mut enc_params, 6).is_ok() {
                 if let Some(ref ep) = enc_params {
                     let _ = ep.SetUINT32(
                         &CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE,
-                        RATE_CONTROL_PEAK_CONSTRAINED_VBR,
+                        RATE_CONTROL_CBR,
                     );
                     let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, bitrate_bps);
-                    let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_MAX_BITRATE, max_bitrate_bps);
                     let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_BUFFER_SIZE, buf_bytes);
                     let _ = ep.SetUINT32(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, 50);
                     let _ = ep.SetUINT32(&CODECAPI_AVENC_MPV_GOP_SIZE, gop_frames);
@@ -348,19 +344,16 @@ impl MfMp4Encoder {
         }
         let codec_api = unsafe { ICodecAPI::from_raw(raw_ptr) };
         let bitrate_bps = bitrate_kbps.saturating_mul(1000);
-        let max_bitrate_bps = bitrate_bps.saturating_mul(115) / 100; // tight 1.15x peak cap
         let buf_bytes = (bitrate_bps / 8).max(256_000);
 
-        let rc = VARIANT::from(RATE_CONTROL_PEAK_CONSTRAINED_VBR);
+        let rc = VARIANT::from(RATE_CONTROL_CBR);
         let mean = VARIANT::from(bitrate_bps);
-        let max = VARIANT::from(max_bitrate_bps);
         let vbv = VARIANT::from(buf_bytes);
         let qvs = VARIANT::from(50u32);
         let gop = VARIANT::from(gop_frames);
         unsafe {
             let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE, &rc);
             let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, &mean);
-            let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_MAX_BITRATE, &max);
             let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_BUFFER_SIZE, &vbv);
             let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, &qvs);
             let _ = codec_api.SetValue(&CODECAPI_AVENC_MPV_GOP_SIZE, &gop);
